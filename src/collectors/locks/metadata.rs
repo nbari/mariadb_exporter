@@ -63,8 +63,15 @@ impl Collector for MetadataLocksCollector {
     #[instrument(skip(self, pool), level = "debug", err, fields(sub_collector = "metadata_locks"))]
     fn collect_once<'a>(&'a self, pool: &'a MySqlPool) -> BoxFuture<'a, Result<Collected>> {
         Box::pin(async move {
-            if let Some(skipped) =
-                crate::collectors::util::performance_schema_gate(pool, &self.denied).await?
+            // `metadata_locks` stays empty unless the MDL instrument is on, and it is off
+            // by default.
+            if let Some(skipped) = crate::collectors::util::performance_schema_source_gate(
+                pool,
+                &self.denied,
+                &["global_instrumentation"],
+                &["wait/lock/metadata/sql/mdl"],
+            )
+            .await?
             {
                 return Ok(skipped);
             }

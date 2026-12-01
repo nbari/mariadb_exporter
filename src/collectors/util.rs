@@ -182,6 +182,70 @@ pub async fn performance_schema_gate(
     }
 }
 
+/// Gates a collector on one `performance_schema` source actually collecting.
+///
+/// `performance_schema` can be on while the source is not: a disabled consumer stops the
+/// tables from being updated (their values freeze), and a disabled instrument records
+/// nothing (`wait/lock/metadata/sql/mdl` is off by default, so `metadata_locks` stays
+/// empty). Every named consumer and instrument must exist and be enabled; otherwise this
+/// returns `Some(Collected::Skipped)` like [`performance_schema_gate`].
+///
+/// # Errors
+///
+/// Returns an error when a check fails for a reason other than the source being absent or
+/// unreadable.
+pub async fn performance_schema_source_gate(
+    pool: &sqlx::MySqlPool,
+    denied: &DeniedOnce,
+    consumers: &[&str],
+    instruments: &[&str],
+) -> Result<Option<crate::collectors::Collected>> {
+    if let Some(skipped) = performance_schema_gate(pool, denied).await? {
+        return Ok(Some(skipped));
+    }
+
+    for (table, names) in [
+        ("setup_consumers", consumers),
+        ("setup_instruments", instruments),
+    ] {
+        if names.is_empty() {
+            continue;
+        }
+        let placeholders = vec!["?"; names.len()].join(",");
+        // Only the table name and the placeholders are formatted; the names are bound.
+        let query = format!(
+            "SELECT COUNT(*) FROM performance_schema.{table} \
+             WHERE NAME IN ({placeholders}) AND ENABLED = 'YES'"
+        );
+        let mut statement = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(query));
+        for name in names {
+            statement = statement.bind(*name);
+        }
+        match statement.fetch_one(pool).await {
+            Ok(enabled) if usize::try_from(enabled).is_ok_and(|n| n == names.len()) => {}
+            Ok(_) => {
+                debug!(
+                    ?names,
+                    table, "performance_schema source is disabled; skipping"
+                );
+                return Ok(Some(crate::collectors::Collected::Skipped));
+            }
+            Err(e) => match classify_query_error(&e) {
+                QueryFailure::Absent => {
+                    debug!(error = %e, table, "performance_schema setup table unavailable; skipping");
+                    return Ok(Some(crate::collectors::Collected::Skipped));
+                }
+                QueryFailure::Denied => {
+                    denied.report("performance_schema setup tables", &e);
+                    return Ok(Some(crate::collectors::Collected::Skipped));
+                }
+                QueryFailure::Fault => return Err(e.into()),
+            },
+        }
+    }
+    Ok(None)
+}
+
 impl DeniedOnce {
     /// Report a denied optional source: `warn!` the first time, `debug!` afterwards.
     pub fn report(&self, source: &str, error: &sqlx::Error) {

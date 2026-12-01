@@ -156,22 +156,44 @@ pub async fn get_mariadb_version(pool: &MySqlPool) -> Result<String> {
     Ok(row.0)
 }
 
-/// Whether the server is collecting statement digests: `performance_schema` on and its
-/// `statements_digest` consumer enabled. The statements collector skips otherwise, so its
-/// tests can only expect metrics when this holds; with `performance_schema` off (the
-/// stock image, as in CI) the tables exist but stay empty.
+/// Whether a `performance_schema` source is collecting: `performance_schema` on, and every
+/// named consumer and instrument present and enabled. This is the condition the collectors
+/// gate on; with `performance_schema` off (the stock image, as in CI) the tables exist but
+/// stay empty, so tests may only expect metrics when this holds.
 #[allow(dead_code)]
-pub async fn statement_digests_collected(pool: &MySqlPool) -> Result<bool> {
+pub async fn performance_schema_source_collected(
+    pool: &MySqlPool,
+    consumers: &[&str],
+    instruments: &[&str],
+) -> Result<bool> {
     let enabled: i64 = sqlx::query_scalar("SELECT @@performance_schema")
         .fetch_one(pool)
         .await?;
     if enabled == 0 {
         return Ok(false);
     }
-    let consumer: Option<String> = sqlx::query_scalar(
-        "SELECT ENABLED FROM performance_schema.setup_consumers WHERE NAME = 'statements_digest'",
-    )
-    .fetch_optional(pool)
-    .await?;
-    Ok(consumer.is_none_or(|value| value.eq_ignore_ascii_case("YES")))
+    for (table, names) in [
+        ("setup_consumers", consumers),
+        ("setup_instruments", instruments),
+    ] {
+        for name in names {
+            let state: Option<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "SELECT ENABLED FROM performance_schema.{table} WHERE NAME = ?"
+            )))
+            .bind(*name)
+            .fetch_optional(pool)
+            .await?;
+            if !state.is_some_and(|value| value.eq_ignore_ascii_case("YES")) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Whether the server is collecting statement digests.
+#[allow(dead_code)]
+pub async fn statement_digests_collected(pool: &MySqlPool) -> Result<bool> {
+    performance_schema_source_collected(pool, &["global_instrumentation", "statements_digest"], &[])
+        .await
 }

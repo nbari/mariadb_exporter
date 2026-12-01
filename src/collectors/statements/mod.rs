@@ -154,33 +154,17 @@ impl Collector for StatementsCollector {
                 return Ok(Collected::Skipped);
             }
 
-            if let Some(skipped) =
-                crate::collectors::util::performance_schema_gate(pool, &self.denied).await?
+            // With `global_instrumentation` or `statements_digest` off the digest table is
+            // no longer updated: its sums would be served as current while frozen.
+            if let Some(skipped) = crate::collectors::util::performance_schema_source_gate(
+                pool,
+                &self.denied,
+                &["global_instrumentation", "statements_digest"],
+                &[],
+            )
+            .await?
             {
                 return Ok(skipped);
-            }
-
-            // With the `statements_digest` consumer off the digest table is no longer
-            // updated: its sums would be served as current while frozen.
-            let consumer = match sqlx::query_scalar::<_, String>(
-                "SELECT ENABLED FROM performance_schema.setup_consumers WHERE NAME = 'statements_digest'",
-            )
-            .fetch_optional(pool)
-            .await
-            {
-                Ok(consumer) => consumer,
-                Err(e) => match classify_query_error(&e) {
-                    QueryFailure::Absent => None,
-                    QueryFailure::Denied => {
-                        self.denied.report("performance_schema.setup_consumers", &e);
-                        return Ok(Collected::Skipped);
-                    }
-                    QueryFailure::Fault => return Err(e.into()),
-                },
-            };
-            if consumer.is_some_and(|enabled| !enabled.eq_ignore_ascii_case("YES")) {
-                debug!("statements_digest consumer is disabled; skipping collection");
-                return Ok(Collected::Skipped);
             }
 
             // Aggregate totals

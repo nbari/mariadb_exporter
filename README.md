@@ -520,5 +520,5 @@ See [grafana/README.md](grafana/README.md) for detailed dashboard documentation.
 
 * User statistics: enable with `SET GLOBAL userstat=ON;` (or `@@userstat=1`) to expose `userstat` metrics.
 * Metadata locks: load `metadata_lock_info` plugin for the `metadata` collector.
-* Performance schema is needed for statements/locks collectors to return data.
+* Performance schema is needed for statements/locks collectors to return data. Each source is published only while it collects: statement digests need the `global_instrumentation` and `statements_digest` consumers, and `mariadb_perf_schema_metadata_lock_count` needs the metadata lock instrument, which is off by default (`performance_schema_instrument='wait/lock/metadata/sql/mdl=ON'` in the server configuration).
 * Optional collectors skip gracefully when prerequisites aren't present.

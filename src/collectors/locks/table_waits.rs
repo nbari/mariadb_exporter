@@ -62,8 +62,13 @@ impl Collector for TableLockWaitsCollector {
     #[instrument(skip(self, pool), level = "debug", err, fields(sub_collector = "table_lock_waits"))]
     fn collect_once<'a>(&'a self, pool: &'a MySqlPool) -> BoxFuture<'a, Result<Collected>> {
         Box::pin(async move {
-            if let Some(skipped) =
-                crate::collectors::util::performance_schema_gate(pool, &self.denied).await?
+            if let Some(skipped) = crate::collectors::util::performance_schema_source_gate(
+                pool,
+                &self.denied,
+                &["global_instrumentation"],
+                &["wait/lock/table/sql/handler"],
+            )
+            .await?
             {
                 return Ok(skipped);
             }
