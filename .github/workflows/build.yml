@@ -52,6 +52,13 @@ jobs:
             target: x86_64-apple-darwin
             feature-set: default
 
+          # The release also ships aarch64-apple-darwin; build it here so a break there
+          # fails CI OK instead of the release.
+          - build: macos-arm64
+            os: macos-latest
+            target: aarch64-apple-darwin
+            feature-set: default
+
           - build: macos-telemetry
             os: macos-latest
             target: x86_64-apple-darwin
@@ -97,10 +104,10 @@ jobs:
           bash .github/container/build-native.sh "$ARCH" "target/$TARGET/release/$PACKAGE" "$PACKAGE:ci"
           bash .github/container/smoke-test.sh "$PACKAGE:ci" "$VERSION"
 
-      # Packaging is checked here too, so a broken RPM/DEB definition fails CI on
-      # develop instead of the release.
+      # Packaging is checked here too, for both architectures the release packages, so a
+      # broken RPM/DEB definition fails CI on develop instead of the release.
       - name: Package RPM and DEB
-        if: matrix.build == 'linux-default'
+        if: matrix.build == 'linux-default' || matrix.build == 'linux-arm64'
         uses: ./.github/actions/linux-packages
         with:
           target: ${{ matrix.target }}

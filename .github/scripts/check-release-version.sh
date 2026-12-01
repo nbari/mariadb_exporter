@@ -8,6 +8,17 @@ tags="$(gh api --paginate "repos/$GITHUB_REPOSITORY/tags?per_page=100" --jq '.[]
 latest="$(awk '/^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/' <<<"$tags" | LC_ALL=C sort -V | tail -n 1)"
 [[ -n "$latest" ]] || exit 0
 
+# The release claims its tag before publishing, so a retry of the same run finds its own
+# version already tagged; that is allowed only at the commit being released.
+if [[ "$latest" == "$version" ]]; then
+    tag_sha="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$version" --jq '.object | select(.type == "commit").sha')"
+    if [[ -n "${GITHUB_SHA:-}" && "$tag_sha" == "$GITHUB_SHA" ]]; then
+        exit 0
+    fi
+    echo "::error::$version is already tagged at $tag_sha."
+    exit 1
+fi
+
 IFS=. read -r major minor patch <<<"$latest"
 next_patch="$major.$minor.$((patch + 1))"
 next_minor="$major.$((minor + 1)).0"

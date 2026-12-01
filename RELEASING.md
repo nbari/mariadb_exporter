@@ -210,8 +210,12 @@ gh attestation verify "oci://$image@sha256:<index-digest>" --repo "$repo" \
 
 The recipes, workflow, actions and scripts are shared with
 [cron-when](https://github.com/nbari/cron-when), which documents how to adopt
-them in another project. `.justfiles/release.just` and `.github/scripts` are
-copied unchanged; the build action, the packaging check, the container files
+them in another project. `.justfiles/release.just` is copied unchanged. The
+release scripts add one step: `github-release.sh` creates the version tag at the
+checked commit (create-only) before publishing the draft, so a tag made by
+anyone else in the meantime stops the release instead of being released, and
+`check-release-version.sh` accepts a version already tagged at the same commit
+so a retry passes. The build action, the packaging check, the container files
 and the release workflow are adapted to this exporter.
 
 ## Settings

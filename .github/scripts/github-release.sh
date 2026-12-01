@@ -32,6 +32,25 @@ verify_draft_assets() {
     [[ "$actual" == "$expected" ]] || fail "The uploaded draft assets differ from the verified build."
 }
 
+# Pins the tag to the checked commit before the release is published. Creating a ref is
+# create-only, so a tag someone else made in the meantime is never moved; it must already
+# point here, as it does when an earlier attempt of this run claimed it. Publishing then
+# finds the tag in place: GitHub ignores target_commitish once the tag exists.
+claim_tag() {
+    if gh api -X POST "repos/$GITHUB_REPOSITORY/git/refs" \
+        -f "ref=refs/tags/$VERSION" -f "sha=$GITHUB_SHA" >/dev/null 2>&1; then
+        echo "Tagged $VERSION at $GITHUB_SHA."
+        return
+    fi
+    local claimed
+    claimed="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$VERSION" \
+        --jq '.object | select(.type == "commit").sha')" ||
+        fail "Could not create or read tag $VERSION."
+    [[ "$claimed" == "$GITHUB_SHA" ]] ||
+        fail "Tag $VERSION already points at $claimed instead of $GITHUB_SHA."
+    echo "Tag $VERSION already points at $GITHUB_SHA."
+}
+
 local_sums="$(cd dist && sha256sum -- *)"
 crate_sum="$(sha256sum -- "dist/$PACKAGE-$VERSION.crate" | cut -d ' ' -f 1)"
 existing="$(find_release)"
@@ -54,6 +73,7 @@ if [[ "$existing" == null ]] || jq -e '.draft == true' <<<"$existing" >/dev/null
     [[ "$held" == absent || "$held" == "$crate_sum" ]] ||
         fail "crates.io already holds $PACKAGE $VERSION with different bytes. Reconcile the package or choose another allowed version."
     bash .github/scripts/check-release-version.sh "$VERSION"
+    claim_tag
     gh api -X PATCH "$releases/$(jq -er .id <<<"$draft")" -F draft=false -f make_latest=true >/dev/null
 else
     echo "Verifying the already published release $VERSION."
