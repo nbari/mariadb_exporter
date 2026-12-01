@@ -24,7 +24,7 @@ use futures::future::BoxFuture;
 use prometheus::{IntGaugeVec, Opts, Registry};
 use sqlx::MySqlPool;
 use std::sync::{Arc, Mutex};
-use sysinfo::MemoryRefreshKind;
+use sysinfo::{MemoryRefreshKind, System};
 use tracing::{debug, instrument, warn};
 
 /// Converts a `u64` byte count into the `i64` a Prometheus `IntGauge` stores,
@@ -170,6 +170,17 @@ impl MemoryCollector {
             return;
         };
 
+        // A fresh handle per sample: `sysinfo` keeps the previous values when a refresh
+        // fails (a /proc/meminfo that reads empty), so a reused handle would serve the old
+        // total as current. A new one starts at zero, which the check below catches. The
+        // handle holds no processes, so creating it is cheap.
+        match System::new() {
+            Ok(fresh) => *system = fresh,
+            Err(error) => {
+                warn!(error = %error, "could not create a host system handle; memory not updated");
+                return;
+            }
+        }
         system.refresh_memory_specifics(MemoryRefreshKind::nothing().with_ram().with_swap());
 
         // A host always has memory: a total of 0 means the source could not be read (an
