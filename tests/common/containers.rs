@@ -102,3 +102,75 @@ pub fn container_start_failed(
     eprintln!("Skipping {test_name}: the container failed to start: {error}");
     Ok(())
 }
+
+/// Starts a disposable `MariaDB` container with extra server options and returns it with a
+/// pool bound to it, for tests that need server settings or statistics of their own.
+///
+/// `server_args` are passed to `mariadbd` (for example `--performance-schema=ON`). Returns
+/// `Ok(None)` for a logged skip when no container runtime is usable and the runtime is not
+/// required; a required runtime that fails is an error.
+///
+/// # Errors
+///
+/// Returns an error when the runtime is required but missing or the container fails to
+/// start, or when connecting to the started container fails.
+pub async fn isolated_mariadb(
+    test_name: &str,
+    server_args: &[&str],
+) -> anyhow::Result<
+    Option<(
+        testcontainers_modules::testcontainers::ContainerAsync<
+            testcontainers_modules::mariadb::Mariadb,
+        >,
+        sqlx::MySqlPool,
+    )>,
+> {
+    use testcontainers_modules::{
+        mariadb::Mariadb,
+        testcontainers::{ImageExt, core::IntoContainerPort, runners::AsyncRunner},
+    };
+
+    if !ensure_container_runtime_for_test(test_name)? {
+        return Ok(None);
+    }
+
+    let mut cmd = vec!["mariadbd".to_string()];
+    cmd.extend(server_args.iter().map(ToString::to_string));
+
+    let mut last_error = None;
+    let mut container = None;
+    for attempt in 1..=3_u64 {
+        match Mariadb::default()
+            .with_tag("11.8")
+            .with_env_var("MARIADB_ROOT_PASSWORD", "root")
+            .with_env_var("MARIADB_ROOT_HOST", "%")
+            .with_cmd(cmd.clone())
+            .start()
+            .await
+        {
+            Ok(started) => {
+                container = Some(started);
+                break;
+            }
+            Err(e) => {
+                eprintln!("starting MariaDB for {test_name} failed (attempt {attempt}/3): {e}");
+                last_error = Some(e);
+                tokio::time::sleep(std::time::Duration::from_secs(attempt * 5)).await;
+            }
+        }
+    }
+    let Some(container) = container else {
+        let error = last_error.map_or_else(|| "no attempt was made".to_string(), |e| e.to_string());
+        container_start_failed(test_name, &error)?;
+        return Ok(None);
+    };
+
+    let port = container.get_host_port_ipv4(3306.tcp()).await?;
+    let host = container.get_host().await?.to_string();
+    let pool = sqlx::mysql::MySqlPoolOptions::new()
+        .max_connections(3)
+        .acquire_timeout(std::time::Duration::from_secs(30))
+        .connect(&format!("mysql://root:root@{host}:{port}/mysql"))
+        .await?;
+    Ok(Some((container, pool)))
+}

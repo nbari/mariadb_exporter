@@ -167,6 +167,28 @@ impl Collector for StatementsCollector {
                 return Ok(skipped);
             }
 
+            // A digest table with no room (`performance_schema_digests_size = 0`) records
+            // nothing although both consumers are on; its sums would read as zero activity.
+            // -1 means sized automatically.
+            match sqlx::query_scalar::<_, i64>("SELECT @@performance_schema_digests_size")
+                .fetch_one(pool)
+                .await
+            {
+                Ok(0) => {
+                    debug!("performance_schema_digests_size is 0; skipping collection");
+                    return Ok(Collected::Skipped);
+                }
+                Ok(_) => {}
+                Err(e) => match classify_query_error(&e) {
+                    QueryFailure::Absent => {}
+                    QueryFailure::Denied => {
+                        self.denied.report("@@performance_schema_digests_size", &e);
+                        return Ok(Collected::Skipped);
+                    }
+                    QueryFailure::Fault => return Err(e.into()),
+                },
+            }
+
             // Aggregate totals
             let totals_span = info_span!(
                 "db.query",
