@@ -11,7 +11,7 @@ use tracing_futures::Instrument as _;
 
 /// Collector for table lock waits from `performance_schema`.
 ///
-/// `performance_schema.table_lock_waits_summary_global` is optional. When it cannot be read
+/// `performance_schema.table_lock_waits_summary_by_table` is optional. When it cannot be read
 /// the number of waits is unknown, so the zero-label series disappears instead of reporting
 /// a fabricated `0`.
 #[derive(Clone)]
@@ -66,13 +66,16 @@ impl Collector for TableLockWaitsCollector {
                 "db.query",
                 db.system = "mysql",
                 db.operation = "SELECT",
-                db.statement = "SELECT CAST(SUM(COUNT_STAR) AS UNSIGNED) FROM performance_schema.table_lock_waits_summary_global",
+                db.statement = "SELECT CAST(COALESCE(SUM(COUNT_STAR),0) AS UNSIGNED) FROM performance_schema.table_lock_waits_summary_by_table",
                 otel.kind = "client"
             );
 
-            let result: Result<i64, sqlx::Error> = sqlx::query_scalar(
+            // MariaDB has no `table_lock_waits_summary_global` (MySQL does not either), so
+            // the global total is the sum over the per-table summary. The column is
+            // UNSIGNED, which SQLx refuses to decode as `i64`.
+            let result: Result<u64, sqlx::Error> = sqlx::query_scalar(
                 "SELECT CAST(COALESCE(SUM(COUNT_STAR),0) AS UNSIGNED)
-                 FROM performance_schema.table_lock_waits_summary_global",
+                 FROM performance_schema.table_lock_waits_summary_by_table",
             )
             .fetch_one(pool)
             .instrument(span)
@@ -80,7 +83,9 @@ impl Collector for TableLockWaitsCollector {
 
             match result {
                 Ok(waits) => {
-                    self.lock_waits.with_label_values(&NO_LABELS).set(waits);
+                    self.lock_waits
+                        .with_label_values(&NO_LABELS)
+                        .set(i64::try_from(waits).unwrap_or(i64::MAX));
                     Ok(Collected::Fresh)
                 }
                 Err(e) => match classify_query_error(&e) {
@@ -90,7 +95,7 @@ impl Collector for TableLockWaitsCollector {
                     }
                     QueryFailure::Denied => {
                         self.denied
-                            .report("performance_schema.table_lock_waits_summary_global", &e);
+                            .report("performance_schema.table_lock_waits_summary_by_table", &e);
                         Ok(Collected::Skipped)
                     }
                     QueryFailure::Fault => Err(e.into()),
