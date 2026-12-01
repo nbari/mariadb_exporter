@@ -2,8 +2,9 @@
 //! collectors, matching names exactly and case-sensitively.
 //!
 //! The exclusion list is process-wide and can be set only once, so this is its own test
-//! binary, with a single test: it creates throwaway schemas on the test server and drops
-//! them afterwards.
+//! binary. The schema half creates and drops throwaway schemas on the test server; the
+//! digest half seeds statement digests, so it runs on a disposable container of its own
+//! and never touches the test server's statistics.
 
 mod common;
 
@@ -13,7 +14,7 @@ use mariadb_exporter::collectors::{
     util::set_excluded_databases,
 };
 use prometheus::Registry;
-use sqlx::{Connection, MySqlPool};
+use sqlx::MySqlPool;
 
 const KEPT: &str = "mdbexp_exclude_kept";
 const EXCLUDED: &str = "mdbexp_exclude_skipped";
@@ -58,20 +59,21 @@ fn schema_labels(registry: &Registry, family_name: &str) -> Vec<String> {
 
 /// Runs a slow statement with `schema` as the default database, so it ranks among the
 /// top digests under that schema.
-async fn seed_digest(dsn: &str, schema: &str) -> Result<()> {
-    let mut conn = sqlx::MySqlConnection::connect(dsn).await?;
+async fn seed_digest(pool: &MySqlPool, schema: &str) -> Result<()> {
+    let mut conn = pool.acquire().await?;
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!("USE `{schema}`")))
-        .execute(&mut conn)
+        .execute(&mut *conn)
         .await?;
     // Text protocol: the digest table records it like any client statement.
     sqlx::raw_sql("SELECT SLEEP(0.3)")
-        .execute(&mut conn)
+        .execute(&mut *conn)
         .await?;
+    // Leave the pool's connections in their default database.
     conn.close().await?;
     Ok(())
 }
 
-async fn check(pool: &MySqlPool, case_sensitive: bool) -> Result<()> {
+async fn check_tables(pool: &MySqlPool, case_sensitive: bool) -> Result<()> {
     let schema = SchemaCollector::new();
     let registry = Registry::new();
     schema.register_metrics(&registry)?;
@@ -97,28 +99,64 @@ async fn check(pool: &MySqlPool, case_sensitive: bool) -> Result<()> {
         }
     }
 
-    if !common::statement_digests_collected(pool).await? {
-        println!("statement digests are not collected on this server; digest part skipped");
-        return Ok(());
-    }
+    Ok(())
+}
 
-    let dsn = common::get_test_dsn();
-    // Start from an empty digest table so the seeded statements are the top digests. The
-    // test DSN is a disposable local server (tests/support/test_dsn.rs).
-    sqlx::query("TRUNCATE TABLE performance_schema.events_statements_summary_by_digest")
-        .execute(pool)
+#[tokio::test]
+async fn excluded_databases_are_left_out_of_table_sizes() -> Result<()> {
+    set_excluded_databases(vec![EXCLUDED.to_string()]);
+
+    let pool = common::create_test_pool().await?;
+    // With lower_case_table_names set, names that differ only in case are one schema.
+    let lower_case: u64 = sqlx::query_scalar("SELECT @@lower_case_table_names")
+        .fetch_one(&pool)
         .await?;
-    seed_digest(&dsn, KEPT).await?;
-    seed_digest(&dsn, EXCLUDED).await?;
-    if case_sensitive {
-        seed_digest(&dsn, KEPT_CASE).await?;
+    let case_sensitive = lower_case == 0;
+    let schemas: &[&str] = if case_sensitive {
+        &[KEPT, EXCLUDED, KEPT_CASE]
+    } else {
+        &[KEPT, EXCLUDED]
+    };
+
+    create_schemas(&pool, schemas).await?;
+    let checked = check_tables(&pool, case_sensitive).await;
+    drop_schemas(&pool, schemas).await?;
+    pool.close().await;
+    checked
+}
+
+#[tokio::test]
+async fn excluded_databases_are_left_out_of_top_digests() -> Result<()> {
+    set_excluded_databases(vec![EXCLUDED.to_string()]);
+
+    let Some((_container, pool)) = common::containers::isolated_mariadb(
+        "excluded_databases_are_left_out_of_top_digests",
+        &["--performance-schema=ON"],
+    )
+    .await?
+    else {
+        return Ok(());
+    };
+    let lower_case: u64 = sqlx::query_scalar("SELECT @@lower_case_table_names")
+        .fetch_one(&pool)
+        .await?;
+    let case_sensitive = lower_case == 0;
+    let schemas: &[&str] = if case_sensitive {
+        &[KEPT, EXCLUDED, KEPT_CASE]
+    } else {
+        &[KEPT, EXCLUDED]
+    };
+    create_schemas(&pool, schemas).await?;
+    for schema in schemas {
+        seed_digest(&pool, schema).await?;
     }
 
     let statements = StatementsCollector::new();
     let registry = Registry::new();
     statements.register_metrics(&registry)?;
-    statements.collect(pool).await?;
+    statements.collect(&pool).await?;
     let digests = schema_labels(&registry, "mariadb_perf_schema_digest_latency_seconds");
+    pool.close().await;
 
     assert!(
         !digests.iter().any(|s| s == EXCLUDED),
@@ -135,27 +173,4 @@ async fn check(pool: &MySqlPool, case_sensitive: bool) -> Result<()> {
         );
     }
     Ok(())
-}
-
-#[tokio::test]
-async fn excluded_databases_are_left_out_exactly() -> Result<()> {
-    set_excluded_databases(vec![EXCLUDED.to_string()]);
-
-    let pool = common::create_test_pool().await?;
-    // With lower_case_table_names set, names that differ only in case are one schema.
-    let lower_case: u64 = sqlx::query_scalar("SELECT @@lower_case_table_names")
-        .fetch_one(&pool)
-        .await?;
-    let case_sensitive = lower_case == 0;
-    let schemas: &[&str] = if case_sensitive {
-        &[KEPT, EXCLUDED, KEPT_CASE]
-    } else {
-        &[KEPT, EXCLUDED]
-    };
-
-    create_schemas(&pool, schemas).await?;
-    let checked = check(&pool, case_sensitive).await;
-    drop_schemas(&pool, schemas).await?;
-    pool.close().await;
-    checked
 }
