@@ -83,7 +83,9 @@ impl TablesCollector {
         let user_excluded = if placeholders.is_empty() {
             String::new()
         } else {
-            format!(" AND TABLE_SCHEMA NOT IN ({placeholders})")
+            // Compared as bytes: `--exclude-databases` is exact and case-sensitive, while
+            // the column's collation would also match a schema differing only in case.
+            format!(" AND CAST(TABLE_SCHEMA AS BINARY) NOT IN ({placeholders})")
         };
 
         let query = format!(

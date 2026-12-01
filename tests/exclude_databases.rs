@@ -1,24 +1,30 @@
-//! `--exclude-databases` keeps the named schemas out of the schema collector.
+//! `--exclude-databases` keeps the named schemas out of the schema and statements
+//! collectors, matching names exactly and case-sensitively.
 //!
 //! The exclusion list is process-wide and can be set only once, so this is its own test
-//! binary. It creates two throwaway schemas on the test server and drops them afterwards.
+//! binary, with a single test: it creates throwaway schemas on the test server and drops
+//! them afterwards.
 
 mod common;
 
 use anyhow::Result;
 use mariadb_exporter::collectors::{
-    Collector, schema::SchemaCollector, util::set_excluded_databases,
+    Collector, schema::SchemaCollector, statements::StatementsCollector,
+    util::set_excluded_databases,
 };
 use prometheus::Registry;
+use sqlx::{Connection, MySqlPool};
 
 const KEPT: &str = "mdbexp_exclude_kept";
 const EXCLUDED: &str = "mdbexp_exclude_skipped";
+/// Differs from [`EXCLUDED`] only in case, so it must be kept.
+const KEPT_CASE: &str = "Mdbexp_Exclude_Skipped";
 
-async fn create_schemas(pool: &sqlx::MySqlPool) -> Result<()> {
-    for schema in [KEPT, EXCLUDED] {
+async fn create_schemas(pool: &MySqlPool, schemas: &[&str]) -> Result<()> {
+    for schema in schemas {
         sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-            "CREATE DATABASE IF NOT EXISTS {schema};
-             CREATE TABLE IF NOT EXISTS {schema}.probe (id INT PRIMARY KEY);"
+            "CREATE DATABASE IF NOT EXISTS `{schema}`;
+             CREATE TABLE IF NOT EXISTS `{schema}`.probe (id INT PRIMARY KEY);"
         )))
         .execute(pool)
         .await?;
@@ -26,10 +32,10 @@ async fn create_schemas(pool: &sqlx::MySqlPool) -> Result<()> {
     Ok(())
 }
 
-async fn drop_schemas(pool: &sqlx::MySqlPool) -> Result<()> {
-    for schema in [KEPT, EXCLUDED] {
+async fn drop_schemas(pool: &MySqlPool, schemas: &[&str]) -> Result<()> {
+    for schema in schemas {
         sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-            "DROP DATABASE IF EXISTS {schema}"
+            "DROP DATABASE IF EXISTS `{schema}`"
         )))
         .execute(pool)
         .await?;
@@ -37,67 +43,117 @@ async fn drop_schemas(pool: &sqlx::MySqlPool) -> Result<()> {
     Ok(())
 }
 
-#[tokio::test]
-async fn excluded_databases_are_left_out_of_the_schema_collector() -> Result<()> {
-    set_excluded_databases(vec![EXCLUDED.to_string()]);
-
-    let pool = common::create_test_pool().await?;
-    create_schemas(&pool).await?;
-
-    let collector = SchemaCollector::new();
-    let registry = Registry::new();
-    collector.register_metrics(&registry)?;
-    let collected = collector.collect(&pool).await;
-
-    drop_schemas(&pool).await?;
-    pool.close().await;
-    collected?;
-
-    let schemas: Vec<String> = registry
+/// The `schema` label values one family published.
+fn schema_labels(registry: &Registry, family_name: &str) -> Vec<String> {
+    registry
         .gather()
         .iter()
-        .filter(|family| family.name() == "mariadb_info_schema_table_size_bytes")
+        .filter(|family| family.name() == family_name)
         .flat_map(|family| family.get_metric().iter())
         .flat_map(|metric| metric.get_label().iter())
         .filter(|label| label.name() == "schema")
         .map(|label| label.value().to_string())
-        .collect();
+        .collect()
+}
+
+/// Runs a slow statement with `schema` as the default database, so it ranks among the
+/// top digests under that schema.
+async fn seed_digest(dsn: &str, schema: &str) -> Result<()> {
+    let mut conn = sqlx::MySqlConnection::connect(dsn).await?;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("USE `{schema}`")))
+        .execute(&mut conn)
+        .await?;
+    // Text protocol: the digest table records it like any client statement.
+    sqlx::raw_sql("SELECT SLEEP(0.3)").execute(&mut conn).await?;
+    conn.close().await?;
+    Ok(())
+}
+
+async fn check(pool: &MySqlPool, case_sensitive: bool) -> Result<()> {
+    let schema = SchemaCollector::new();
+    let registry = Registry::new();
+    schema.register_metrics(&registry)?;
+    schema.collect(pool).await?;
+    let tables = schema_labels(&registry, "mariadb_info_schema_table_size_bytes");
 
     assert!(
-        !schemas.iter().any(|schema| schema == EXCLUDED),
-        "an excluded schema was published: {schemas:?}"
+        !tables.iter().any(|s| s == EXCLUDED),
+        "an excluded schema was published: {tables:?}"
     );
     // The collector reports the 20 largest tables, so on a busy server the empty probe
-    // table may rank below that; only assert it when there is room for it.
-    if schemas.len() < 20 {
+    // tables may rank below that; only assert them when there is room.
+    if tables.len() < 20 {
         assert!(
-            schemas.iter().any(|schema| schema == KEPT),
-            "a schema that is not excluded is missing: {schemas:?}"
+            tables.iter().any(|s| s == KEPT),
+            "{KEPT} missing: {tables:?}"
+        );
+        if case_sensitive {
+            assert!(
+                tables.iter().any(|s| s == KEPT_CASE),
+                "{KEPT_CASE} differs only in case and must be kept: {tables:?}"
+            );
+        }
+    }
+
+    if !common::statement_digests_collected(pool).await? {
+        println!("statement digests are not collected on this server; digest part skipped");
+        return Ok(());
+    }
+
+    let dsn = common::get_test_dsn();
+    // Start from an empty digest table so the seeded statements are the top digests. The
+    // test DSN is a disposable local server (tests/support/test_dsn.rs).
+    sqlx::query("TRUNCATE TABLE performance_schema.events_statements_summary_by_digest")
+        .execute(pool)
+        .await?;
+    seed_digest(&dsn, KEPT).await?;
+    seed_digest(&dsn, EXCLUDED).await?;
+    if case_sensitive {
+        seed_digest(&dsn, KEPT_CASE).await?;
+    }
+
+    let statements = StatementsCollector::new();
+    let registry = Registry::new();
+    statements.register_metrics(&registry)?;
+    statements.collect(pool).await?;
+    let digests = schema_labels(&registry, "mariadb_perf_schema_digest_latency_seconds");
+
+    assert!(
+        !digests.iter().any(|s| s == EXCLUDED),
+        "an excluded schema was published in the top digests: {digests:?}"
+    );
+    assert!(
+        digests.iter().any(|s| s == KEPT),
+        "{KEPT} missing: {digests:?}"
+    );
+    if case_sensitive {
+        assert!(
+            digests.iter().any(|s| s == KEPT_CASE),
+            "{KEPT_CASE} differs only in case and must be kept: {digests:?}"
         );
     }
     Ok(())
 }
 
-/// The top-digest query gains a bound `NOT IN` clause when databases are excluded; it must
-/// still run, and keep excluded schemas out of the `schema` label.
 #[tokio::test]
-async fn excluded_databases_are_left_out_of_the_top_digests() -> Result<()> {
+async fn excluded_databases_are_left_out_exactly() -> Result<()> {
     set_excluded_databases(vec![EXCLUDED.to_string()]);
 
     let pool = common::create_test_pool().await?;
-    let collector = mariadb_exporter::collectors::statements::StatementsCollector::new();
-    let registry = Registry::new();
-    collector.register_metrics(&registry)?;
-    let collected = collector.collect(&pool).await;
-    pool.close().await;
-    collected?;
+    // With lower_case_table_names set, names that differ only in case are one schema.
+    let lower_case: u64 = sqlx::query_scalar("SELECT @@lower_case_table_names")
+        .fetch_one(&pool)
+        .await?;
+    let case_sensitive = lower_case == 0;
+    let schemas: &[&str] = if case_sensitive {
+        &[KEPT, EXCLUDED, KEPT_CASE]
+    } else {
+        &[KEPT, EXCLUDED]
+    };
 
-    let published_excluded = registry
-        .gather()
-        .iter()
-        .flat_map(|family| family.get_metric().iter())
-        .flat_map(|metric| metric.get_label().iter())
-        .any(|label| label.name() == "schema" && label.value() == EXCLUDED);
-    assert!(!published_excluded, "an excluded schema was published");
-    Ok(())
+    create_schemas(&pool, schemas).await?;
+    let checked = check(&pool, case_sensitive).await;
+    drop_schemas(&pool, schemas).await?;
+    pool.close().await;
+    checked
 }

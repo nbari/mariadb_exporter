@@ -221,7 +221,10 @@ impl Collector for StatementsCollector {
             let user_excluded = if placeholders.is_empty() {
                 String::new()
             } else {
-                format!(" WHERE SCHEMA_NAME IS NULL OR SCHEMA_NAME NOT IN ({placeholders})")
+                // Compared as bytes: the exclusion is exact and case-sensitive.
+                format!(
+                    " WHERE SCHEMA_NAME IS NULL OR CAST(SCHEMA_NAME AS BINARY) NOT IN ({placeholders})"
+                )
             };
             let query = format!(
                 "SELECT DIGEST, DIGEST_TEXT, SCHEMA_NAME, CAST(SUM_TIMER_WAIT AS UNSIGNED)
