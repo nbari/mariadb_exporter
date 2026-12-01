@@ -1,6 +1,29 @@
 #!/usr/bin/env bash
-# Print a DSN with its credentials masked: everything before the last '@' of the
-# authority, and any password= query parameter. Used by the helper scripts, which must
-# never print a password.
+# Print a DSN with every possible secret removed, for the helper scripts' diagnostics:
+# the user information before the last '@' of the authority is masked, the query string
+# (which can hold user=, password= and socket paths) is replaced by '?***', and anything
+# that still holds a line break, or does not look like a URL, is masked entirely. Pure
+# parameter expansion, so a value spanning several lines is handled as one string.
 set -euo pipefail
-printf '%s\n' "${1-}" | sed -E 's#^([A-Za-z][A-Za-z0-9+.-]*://)[^/?#]*@#\1***@#; s#([?&]password=)[^&]*#\1***#g'
+dsn=${1-}
+
+if [[ "$dsn" != *://* ]]; then
+    printf '%s\n' '***'
+    exit 0
+fi
+scheme=${dsn%%://*}
+rest=${dsn#*://}
+before_query=${rest%%\?*}
+
+if [[ "$before_query" == *@* ]]; then
+    shown="$scheme://***@${before_query##*@}"
+else
+    shown="$scheme://$before_query"
+fi
+if [[ "$rest" == *\?* ]]; then
+    shown+='?***'
+fi
+if [[ "$shown" == *$'\n'* || "$shown" == *$'\r'* || ! "$scheme" =~ ^[A-Za-z][A-Za-z0-9+.-]*$ ]]; then
+    shown='***'
+fi
+printf '%s\n' "$shown"

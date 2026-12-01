@@ -33,7 +33,9 @@ RUN cargo build --release && \
 # Copy initialization scripts
 COPY scripts/setup-exporter-user.sql /docker-entrypoint-initdb.d/01-setup-exporter-user.sql
 COPY scripts/start-exporter.sh /usr/local/bin/start-exporter.sh
-RUN chmod +x /usr/local/bin/start-exporter.sh
+# start-exporter.sh prints its DSN through mask-dsn, from its own directory.
+COPY scripts/mask-dsn /usr/local/bin/mask-dsn
+RUN chmod +x /usr/local/bin/start-exporter.sh /usr/local/bin/mask-dsn
 
 # Copy custom entrypoint that starts both MariaDB and exporter
 COPY scripts/entrypoint-combined.sh /usr/local/bin/entrypoint-combined.sh

@@ -17,8 +17,16 @@ fn helper_scripts_never_print_dsn_credentials() -> anyhow::Result<()> {
         (
             "mysql:///mysql?socket=/s&user=e&password=a@b&x=1",
             "a@b",
-            "mysql:///mysql?socket=/s&user=e&password=***&x=1",
+            "mysql:///mysql?***",
         ),
+        // A line break in the password: a line-based mask would print each fragment.
+        (
+            "mysql://u:first-half\nsecond-half@127.0.0.1/mysql",
+            "half",
+            "mysql://***@127.0.0.1/mysql",
+        ),
+        ("mysql://h:3306/db\n?password=x", "password=x", "***"),
+        ("not a url but maybe a secret", "secret", "***"),
         ("mysql://h:3306/db", "", "mysql://h:3306/db"),
     ] {
         let output = std::process::Command::new("bash")
