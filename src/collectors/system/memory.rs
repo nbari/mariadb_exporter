@@ -34,6 +34,28 @@ fn to_i64(value: u64) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)
 }
 
+/// The `/proc/meminfo` fields the memory gauges are computed from.
+#[cfg(any(target_os = "linux", test))]
+const MEMINFO_FIELDS: [&str; 5] = ["MemTotal", "MemFree", "MemAvailable", "SwapTotal", "SwapFree"];
+
+/// `Ok` when `contents` holds every field in [`MEMINFO_FIELDS`] with a number and a
+/// non-zero `MemTotal`; otherwise the reason it cannot be trusted.
+#[cfg(any(target_os = "linux", test))]
+fn meminfo_is_complete(contents: &str) -> Result<(), String> {
+    for field in MEMINFO_FIELDS {
+        let value = contents.lines().find_map(|line| {
+            let (name, rest) = line.split_once(':')?;
+            (name.trim() == field).then(|| rest.split_whitespace().next()?.parse::<u64>().ok())?
+        });
+        match value {
+            Some(0) if field == "MemTotal" => return Err("MemTotal is 0".to_string()),
+            Some(_) => {}
+            None => return Err(format!("/proc/meminfo has no readable {field}")),
+        }
+    }
+    Ok(())
+}
+
 /// Exposes host memory and swap usage in bytes.
 ///
 /// **Gauges (bytes):**
@@ -170,6 +192,17 @@ impl MemoryCollector {
             return;
         };
 
+        // `sysinfo` leaves a field it did not find at zero, so a partial /proc/meminfo would
+        // publish invented zeros (available 0, used = total). Linux checks the file first.
+        #[cfg(target_os = "linux")]
+        if let Err(reason) = std::fs::read_to_string("/proc/meminfo")
+            .map_err(|e| e.to_string())
+            .and_then(|contents| meminfo_is_complete(&contents))
+        {
+            warn!(reason, "host memory is unreadable; not publishing the memory gauges");
+            return;
+        }
+
         // A fresh handle per sample: `sysinfo` keeps the previous values when a refresh
         // fails (a /proc/meminfo that reads empty), so a reused handle would serve the old
         // total as current. A new one starts at zero, which the check below catches. The
@@ -264,6 +297,17 @@ impl Collector for MemoryCollector {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn meminfo_needs_every_field_it_is_computed_from() {
+        let full = "MemTotal:       16000000 kB\nMemFree:         2000000 kB\n\
+                    MemAvailable:    8000000 kB\nSwapTotal:             0 kB\n\
+                    SwapFree:              0 kB\n";
+        assert_eq!(meminfo_is_complete(full), Ok(()));
+        assert!(meminfo_is_complete("MemTotal:       16000000 kB\n").is_err());
+        assert!(meminfo_is_complete("").is_err());
+        assert!(meminfo_is_complete(&full.replace("16000000", "0")).is_err());
+    }
 
     #[test]
     fn collector_name_is_system_memory() {
