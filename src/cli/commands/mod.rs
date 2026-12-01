@@ -3,31 +3,26 @@ use clap::{
     Arg, ArgAction, ColorChoice, Command,
     builder::styling::{AnsiColor, Effects, Styles},
 };
-use std::sync::LazyLock;
 
 mod collectors;
-
-pub mod built_info {
-    #![allow(clippy::doc_markdown)]
-    include!(concat!(env!("OUT_DIR"), "/built.rs"));
-}
 
 /// CLI spelling of [`DEFAULT_SCRAPE_TIMEOUT_MS`]. Kept in sync by
 /// `scrape_timeout_default_matches_const`.
 const SCRAPE_TIMEOUT_MS_DEFAULT: &str = "15000";
 
-static LONG_VERSION: LazyLock<String> = LazyLock::new(|| {
-    let git_hash = built_info::GIT_COMMIT_HASH.unwrap_or("unknown");
-    let telemetry = if cfg!(feature = "telemetry") {
-        "enabled"
-    } else {
-        "disabled"
-    };
-    format!(
-        "{} - {git_hash} (telemetry: {telemetry})",
-        env!("CARGO_PKG_VERSION")
-    )
-});
+/// What `--version` prints after the binary name: rustc's format from `build.rs`
+/// (`0.11.1 (8ba707eac 2026-11-28)`), then the compiled telemetry capability on its own
+/// line. `-V` prints the package version alone.
+#[cfg(feature = "telemetry")]
+const LONG_VERSION: &str = concat!(
+    env!("MARIADB_EXPORTER_LONG_VERSION"),
+    "\ntelemetry: enabled"
+);
+#[cfg(not(feature = "telemetry"))]
+const LONG_VERSION: &str = concat!(
+    env!("MARIADB_EXPORTER_LONG_VERSION"),
+    "\ntelemetry: disabled"
+);
 
 /// Flags that shape how a scrape is executed, rather than what it collects.
 fn scrape_runtime_args(cmd: Command) -> Command {
@@ -92,7 +87,7 @@ pub fn new() -> Command {
     let cmd = Command::new("mariadb_exporter")
         .about("MariaDB metric exporter for Prometheus")
         .version(env!("CARGO_PKG_VERSION"))
-        .long_version(LONG_VERSION.as_str())
+        .long_version(LONG_VERSION)
         .color(ColorChoice::Auto)
         .styles(styles)
         .arg(
@@ -582,19 +577,60 @@ mod tests {
 
     #[test]
     #[allow(clippy::unwrap_used)]
-    fn test_long_version_includes_git_hash() {
+    fn test_long_version_follows_rustc_format() {
         let command = new();
         let long_version = command.get_long_version().unwrap().to_string();
+        let mut lines = long_version.lines();
 
-        // Should include version and git hash separated by " - "
-        assert!(long_version.contains(env!("CARGO_PKG_VERSION")));
-        assert!(long_version.contains(" - "));
+        // First line: `0.11.1`, `0.11.1 (8ba707eac)` or `0.11.1 (8ba707eac 2026-11-28)`.
+        let first = lines.next().unwrap();
+        let version = env!("CARGO_PKG_VERSION");
+        assert!(first.starts_with(version), "{first:?}");
+        if let Some(commit) = first.strip_prefix(&format!("{version} (")) {
+            let commit = commit.strip_suffix(')').unwrap();
+            let mut parts = commit.split(' ');
+            let sha = parts.next().unwrap();
+            assert_eq!(sha.len(), 9, "{first:?}");
+            assert!(
+                sha.bytes().all(|byte| byte.is_ascii_hexdigit()),
+                "{first:?}"
+            );
+            if let Some(date) = parts.next() {
+                assert_eq!(date.len(), 10, "{first:?}");
+                assert_eq!(date.matches('-').count(), 2, "{first:?}");
+            }
+            assert!(parts.next().is_none(), "{first:?}");
+        } else {
+            assert_eq!(first, version);
+        }
+
         let capability = if cfg!(feature = "telemetry") {
             "enabled"
         } else {
             "disabled"
         };
-        assert!(long_version.contains(&format!("telemetry: {capability}")));
+        assert_eq!(
+            lines.next(),
+            Some(format!("telemetry: {capability}").as_str())
+        );
+        assert_eq!(lines.next(), None);
+    }
+
+    #[test]
+    fn test_version_flags() -> Result<(), &'static str> {
+        for (flag, expected) in [
+            ("-V", env!("CARGO_PKG_VERSION")),
+            ("--version", LONG_VERSION),
+        ] {
+            let name = env!("CARGO_PKG_NAME");
+            let output = new()
+                .try_get_matches_from([name, flag])
+                .err()
+                .ok_or("version flag should exit after printing")?;
+            assert_eq!(output.kind(), clap::error::ErrorKind::DisplayVersion);
+            assert_eq!(output.to_string(), format!("{name} {expected}\n"));
+        }
+        Ok(())
     }
 
     #[test]

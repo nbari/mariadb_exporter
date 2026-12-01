@@ -30,6 +30,20 @@ Or grab a prebuilt binary, `.deb`, or `.rpm` from the
 Linux (`x86_64` and `aarch64`, static musl) and macOS (`x86_64` and `aarch64`).
 Container images (`linux/amd64`, `linux/arm64`) are published to `ghcr.io`.
 
+### Version
+
+`mariadb_exporter -V` prints the package version. `mariadb_exporter --version`
+also includes the short commit hash and commit date when built from a Git
+checkout, and whether the build includes the optional `telemetry` feature:
+
+```text
+mariadb_exporter 0.11.1 (8ba707eac 2026-11-28)
+telemetry: disabled
+```
+
+Crates.io builds include the commit hash recorded by Cargo. A build from
+sources without commit metadata prints the package version.
+
 ## Usage
 
 ### Recommended Setup (Secure)
