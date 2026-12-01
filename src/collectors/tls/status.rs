@@ -147,6 +147,10 @@ impl SslStatusCollector {
     /// or unreadable.
     #[instrument(skip(self, pool), level = "debug", fields(sub_collector = "ssl_status"))]
     async fn collect_inner(&self, pool: &MySqlPool) -> Result<Collected> {
+        // Both reads on one connection: the session values describe the connection that
+        // runs them, and behind a router two pooled connections could reach two servers.
+        let mut conn = pool.acquire().await?;
+
         let span = info_span!(
             "db.query",
             db.system = "mysql",
@@ -155,15 +159,29 @@ impl SslStatusCollector {
             otel.kind = "client"
         );
         // `YES` when the server accepts TLS, `DISABLED` when it was built with TLS but has
-        // it switched off, `NO` without TLS support.
+        // it switched off, `NO` without TLS support. `MySQL` 8.4 removed the variable; then
+        // the server-wide answer is unknown, but the session values are still readable.
         let have_ssl = match sqlx::query_scalar::<_, String>("SELECT @@have_ssl")
-            .fetch_one(pool)
+            .fetch_one(&mut *conn)
             .instrument(span)
             .await
         {
-            Ok(value) => value,
-            Err(e) => return self.unreadable(&e, "@@have_ssl"),
+            Ok(value) => Some(value),
+            // Absent or denied: unknown, and the session read still runs. A fault returns.
+            Err(e) => {
+                let _skipped = self.unreadable(&e, "@@have_ssl")?;
+                None
+            }
         };
+        let server_configured = have_ssl.as_deref().and_then(|value| {
+            if value.eq_ignore_ascii_case("YES") {
+                Some(1)
+            } else if value.eq_ignore_ascii_case("NO") || value.eq_ignore_ascii_case("DISABLED") {
+                Some(0)
+            } else {
+                None
+            }
+        });
 
         let span = info_span!(
             "db.query",
@@ -182,7 +200,7 @@ impl SslStatusCollector {
             )
         ";
         let rows = match sqlx::query_as::<_, (String, String)>(query)
-            .fetch_all(pool)
+            .fetch_all(&mut *conn)
             .instrument(span)
             .await
         {
@@ -193,10 +211,14 @@ impl SslStatusCollector {
         let ssl_data: std::collections::HashMap<String, String> = rows.into_iter().collect();
 
         // Reset only after both reads succeeded, immediately before publishing.
+        drop(conn);
         self.version_info.reset();
-        self.server_configured
-            .with_label_values(&NO_LABELS)
-            .set(i64::from(have_ssl.eq_ignore_ascii_case("YES")));
+        match server_configured {
+            Some(value) => self.server_configured.with_label_values(&NO_LABELS).set(value),
+            None => {
+                let _ = self.server_configured.remove_label_values(&NO_LABELS);
+            }
+        }
 
         // A plaintext or socket connection has no TLS session to describe: the version,
         // cipher and certificate dates are unknown, not zero, so their series go away.
@@ -205,7 +227,7 @@ impl SslStatusCollector {
             let _ = self.cert_not_after_seconds.remove_label_values(&NO_LABELS);
             if !self.plaintext_noted.swap(true, Ordering::Relaxed) {
                 info!(
-                    have_ssl = %have_ssl,
+                    have_ssl = have_ssl.as_deref().unwrap_or("unknown"),
                     "collector.tls: the exporter's connection does not use TLS, so the TLS \
                      version, cipher and certificate dates are not published; use a DSN \
                      with ssl-mode=REQUIRED to collect them"
