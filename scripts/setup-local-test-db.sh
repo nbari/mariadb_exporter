@@ -7,6 +7,23 @@ PORT="${MARIADB_PORT:-3306}"
 USER="${MARIADB_USER:-root}"
 PASS="${MARIADB_PASS:-root}"
 
+# This script creates schemas, tables and users, so like the Rust tests
+# (tests/support/test_dsn.rs) it only runs against this machine, or with
+# MARIADB_EXPORTER_TEST_ALLOW_NONLOCAL=1 against the devcontainer's `mariadb` service.
+case "$HOST" in
+    127.0.0.1 | localhost | ::1 | "[::1]") ;;
+    mariadb)
+        if [[ ! "${MARIADB_EXPORTER_TEST_ALLOW_NONLOCAL:-}" =~ ^(1|true|TRUE)$ ]]; then
+            echo "❌ Refusing to set up test data on '$HOST' without MARIADB_EXPORTER_TEST_ALLOW_NONLOCAL=1." >&2
+            exit 1
+        fi
+        ;;
+    *)
+        echo "❌ Refusing to set up test data on '$HOST': tests run against localhost only." >&2
+        exit 1
+        ;;
+esac
+
 echo "📊 Setting up test database..."
 
 # Wait for MariaDB to be ready

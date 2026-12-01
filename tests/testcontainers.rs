@@ -5,7 +5,7 @@
 mod common;
 
 use anyhow::Context;
-use common::containers::ensure_container_runtime_for_test;
+use common::containers::{container_start_failed, ensure_container_runtime_for_test};
 use mariadb_exporter::collectors::default::replication::ReplicationCollector as DefaultReplicationCollector;
 use mariadb_exporter::collectors::replication::ReplicationCollector;
 use mariadb_exporter::collectors::util::set_base_connect_options_from_dsn;
@@ -56,8 +56,7 @@ async fn collect_metrics_from_mariadb_container() -> anyhow::Result<()> {
     {
         Ok(container) => container,
         Err(e) => {
-            eprintln!("Skipping container integration test: {e}");
-            return Ok(());
+            return container_start_failed("collect_metrics_from_mariadb_container", &e);
         }
     };
 
@@ -783,16 +782,14 @@ async fn replication_lag_from_mariadb_11_8_primary_replica_pair() -> anyhow::Res
     let master = match start_mariadb_with_conf(&network, &master_name, MASTER_CONF).await {
         Ok(container) => container,
         Err(e) => {
-            eprintln!("Skipping replication test: {e}");
-            return Ok(());
+            return container_start_failed("replication test", &e);
         }
     };
 
     let replica = match start_mariadb_with_conf(&network, &replica_name, REPLICA_CONF).await {
         Ok(container) => container,
         Err(e) => {
-            eprintln!("Skipping replication test: {e}");
-            return Ok(());
+            return container_start_failed("replication test", &e);
         }
     };
 

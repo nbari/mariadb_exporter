@@ -84,3 +84,21 @@ pub fn ensure_container_runtime_for_test(test_name: &str) -> anyhow::Result<bool
     eprintln!("{message}; skipping");
     Ok(false)
 }
+
+/// Settles a container that failed to start: an error when the container runtime is
+/// required (`CI=true` or `MARIADB_EXPORTER_REQUIRE_TESTCONTAINERS=1`), otherwise a logged
+/// skip. A strict run must never pass a test that did not run.
+///
+/// # Errors
+///
+/// Returns the start failure when the runtime is required.
+pub fn container_start_failed(
+    test_name: &str,
+    error: &dyn std::fmt::Display,
+) -> anyhow::Result<()> {
+    if should_require_container_runtime() {
+        anyhow::bail!("{test_name}: the container failed to start: {error}");
+    }
+    eprintln!("Skipping {test_name}: the container failed to start: {error}");
+    Ok(())
+}
