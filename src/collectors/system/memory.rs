@@ -24,6 +24,7 @@ use futures::future::BoxFuture;
 use prometheus::{IntGaugeVec, Opts, Registry};
 use sqlx::MySqlPool;
 use std::sync::{Arc, Mutex};
+#[cfg(not(target_os = "linux"))]
 use sysinfo::{MemoryRefreshKind, System};
 use tracing::{debug, instrument, warn};
 
@@ -34,27 +35,56 @@ fn to_i64(value: u64) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)
 }
 
-/// The `/proc/meminfo` fields the memory gauges are computed from.
-#[cfg(any(target_os = "linux", test))]
-const MEMINFO_FIELDS: [&str; 5] = ["MemTotal", "MemFree", "MemAvailable", "SwapTotal", "SwapFree"];
-
-/// `Ok` when `contents` holds every field in [`MEMINFO_FIELDS`] with a number and a
-/// non-zero `MemTotal`; otherwise the reason it cannot be trusted.
-#[cfg(any(target_os = "linux", test))]
-fn meminfo_is_complete(contents: &str) -> Result<(), String> {
-    for field in MEMINFO_FIELDS {
-        let value = contents.lines().find_map(|line| {
-            let (name, rest) = line.split_once(':')?;
-            (name.trim() == field).then(|| rest.split_whitespace().next()?.parse::<u64>().ok())?
-        });
-        match value {
-            Some(0) if field == "MemTotal" => return Err("MemTotal is 0".to_string()),
-            Some(_) => {}
-            None => return Err(format!("/proc/meminfo has no readable {field}")),
-        }
-    }
-    Ok(())
+/// One host memory reading, in bytes.
+#[derive(Debug, PartialEq, Eq)]
+struct MemorySample {
+    total: u64,
+    available: u64,
+    free: u64,
+    used: u64,
+    swap_total: u64,
+    swap_used: u64,
+    swap_free: u64,
 }
+
+/// Parses `/proc/meminfo` into a [`MemorySample`], computing used memory as `sysinfo`
+/// does (`MemTotal - MemAvailable`, `SwapTotal - SwapFree`).
+///
+/// Every field it is computed from must be present with a number, and `MemTotal` must be
+/// non-zero: a partial or empty file is not published as zeros.
+#[cfg(any(target_os = "linux", test))]
+fn parse_meminfo(contents: &str) -> Result<MemorySample, String> {
+    let field = |name: &str| {
+        contents
+            .lines()
+            .find_map(|line| {
+                let (key, rest) = line.split_once(':')?;
+                (key.trim() == name)
+                    .then(|| rest.split_whitespace().next()?.parse::<u64>().ok())?
+            })
+            // /proc/meminfo reports KiB, though it says "kB".
+            .map(|kib| kib.saturating_mul(1024))
+            .ok_or_else(|| format!("/proc/meminfo has no readable {name}"))
+    };
+    let total = field("MemTotal")?;
+    if total == 0 {
+        return Err("MemTotal is 0".to_string());
+    }
+    let available = field("MemAvailable")?;
+    let free = field("MemFree")?;
+    let swap_total = field("SwapTotal")?;
+    let swap_free = field("SwapFree")?;
+    Ok(MemorySample {
+        total,
+        available,
+        free,
+        used: total.saturating_sub(available),
+        swap_total,
+        swap_used: swap_total.saturating_sub(swap_free),
+        swap_free,
+    })
+}
+
 
 /// Exposes host memory and swap usage in bytes.
 ///
@@ -75,6 +105,9 @@ pub struct MemoryCollector {
     swap_total: IntGaugeVec,
     swap_used: IntGaugeVec,
     swap_free: IntGaugeVec,
+    /// The `sysinfo` handle for platforms other than Linux, which parses /proc/meminfo
+    /// itself (see [`MemoryCollector::read_sample`]).
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
     system: Arc<Mutex<LazySystem>>,
     /// Caps the collector at one in-flight blocking sample; see
     /// [`blocking::offload_coalesced`].
@@ -179,7 +212,28 @@ impl MemoryCollector {
         }
     }
 
-    fn collect_stats(&self) {
+    /// Reads host memory. Linux parses `/proc/meminfo` once and publishes from that same
+    /// read: `sysinfo` leaves a field it does not find at zero, so a partial file would
+    /// publish invented zeros, and validating one read while publishing another can mix
+    /// two files. Other platforms use `sysinfo`.
+    #[cfg(target_os = "linux")]
+    // Same signature as the other platforms' version, which reads the `sysinfo` handle.
+    #[allow(clippy::unused_self)]
+    fn read_sample(&self) -> Option<MemorySample> {
+        match std::fs::read_to_string("/proc/meminfo")
+            .map_err(|e| e.to_string())
+            .and_then(|contents| parse_meminfo(&contents))
+        {
+            Ok(sample) => Some(sample),
+            Err(reason) => {
+                warn!(reason, "host memory is unreadable; not publishing the memory gauges");
+                None
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn read_sample(&self) -> Option<MemorySample> {
         let mut guard = match self.system.lock() {
             Ok(guard) => guard,
             Err(poisoned) => {
@@ -188,53 +242,50 @@ impl MemoryCollector {
             }
         };
         // Without a handle there is nothing to read; the gauges keep their last values.
-        let Some(system) = guard.system_handle("system.memory") else {
-            return;
-        };
-
-        // `sysinfo` leaves a field it did not find at zero, so a partial /proc/meminfo would
-        // publish invented zeros (available 0, used = total). Linux checks the file first.
-        #[cfg(target_os = "linux")]
-        if let Err(reason) = std::fs::read_to_string("/proc/meminfo")
-            .map_err(|e| e.to_string())
-            .and_then(|contents| meminfo_is_complete(&contents))
-        {
-            warn!(reason, "host memory is unreadable; not publishing the memory gauges");
-            return;
-        }
-
+        let system = guard.system_handle("system.memory")?;
         // A fresh handle per sample: `sysinfo` keeps the previous values when a refresh
-        // fails (a /proc/meminfo that reads empty), so a reused handle would serve the old
-        // total as current. A new one starts at zero, which the check below catches. The
-        // handle holds no processes, so creating it is cheap.
+        // fails, so a reused handle would serve the old total as current. A new one starts
+        // at zero, which the check below catches. It holds no processes, so it is cheap.
         match System::new() {
             Ok(fresh) => *system = fresh,
             Err(error) => {
                 warn!(error = %error, "could not create a host system handle; memory not updated");
-                return;
+                return None;
             }
         }
         system.refresh_memory_specifics(MemoryRefreshKind::nothing().with_ram().with_swap());
-
-        // A host always has memory: a total of 0 means the source could not be read (an
-        // unreadable /proc/meminfo reads as zeros), so nothing is published from it and the
-        // gauges keep their last values, absent until a first good sample.
+        // A host always has memory: a total of 0 means the source could not be read.
         if system.total_memory() == 0 {
             warn!("host memory reads as 0 bytes; not publishing the memory gauges");
-            return;
+            return None;
         }
+        Some(MemorySample {
+            total: system.total_memory(),
+            available: system.available_memory(),
+            free: system.free_memory(),
+            used: system.used_memory(),
+            swap_total: system.total_swap(),
+            swap_used: system.used_swap(),
+            swap_free: system.free_swap(),
+        })
+    }
 
-        self.total.with_label_values(&NO_LABELS).set(to_i64(system.total_memory()));
-        self.available.with_label_values(&NO_LABELS).set(to_i64(system.available_memory()));
-        self.free.with_label_values(&NO_LABELS).set(to_i64(system.free_memory()));
-        self.used.with_label_values(&NO_LABELS).set(to_i64(system.used_memory()));
-        self.swap_total.with_label_values(&NO_LABELS).set(to_i64(system.total_swap()));
-        self.swap_used.with_label_values(&NO_LABELS).set(to_i64(system.used_swap()));
-        self.swap_free.with_label_values(&NO_LABELS).set(to_i64(system.free_swap()));
-
+    /// Publishes one complete sample; an unreadable one keeps the last good values, which
+    /// are absent until a first good sample.
+    fn collect_stats(&self) {
+        let Some(sample) = self.read_sample() else {
+            return;
+        };
+        self.total.with_label_values(&NO_LABELS).set(to_i64(sample.total));
+        self.available.with_label_values(&NO_LABELS).set(to_i64(sample.available));
+        self.free.with_label_values(&NO_LABELS).set(to_i64(sample.free));
+        self.used.with_label_values(&NO_LABELS).set(to_i64(sample.used));
+        self.swap_total.with_label_values(&NO_LABELS).set(to_i64(sample.swap_total));
+        self.swap_used.with_label_values(&NO_LABELS).set(to_i64(sample.swap_used));
+        self.swap_free.with_label_values(&NO_LABELS).set(to_i64(sample.swap_free));
         debug!(
-            total_mb = system.total_memory() / 1024 / 1024,
-            used_mb = system.used_memory() / 1024 / 1024,
+            total_mb = sample.total / 1024 / 1024,
+            used_mb = sample.used / 1024 / 1024,
             "updated host memory metrics"
         );
     }
@@ -301,12 +352,23 @@ mod tests {
     #[test]
     fn meminfo_needs_every_field_it_is_computed_from() {
         let full = "MemTotal:       16000000 kB\nMemFree:         2000000 kB\n\
-                    MemAvailable:    8000000 kB\nSwapTotal:             0 kB\n\
-                    SwapFree:              0 kB\n";
-        assert_eq!(meminfo_is_complete(full), Ok(()));
-        assert!(meminfo_is_complete("MemTotal:       16000000 kB\n").is_err());
-        assert!(meminfo_is_complete("").is_err());
-        assert!(meminfo_is_complete(&full.replace("16000000", "0")).is_err());
+                    MemAvailable:    8000000 kB\nSwapTotal:        1000 kB\n\
+                    SwapFree:          400 kB\n";
+        assert_eq!(
+            parse_meminfo(full),
+            Ok(MemorySample {
+                total: 16_000_000 * 1024,
+                available: 8_000_000 * 1024,
+                free: 2_000_000 * 1024,
+                used: 8_000_000 * 1024,
+                swap_total: 1000 * 1024,
+                swap_used: 600 * 1024,
+                swap_free: 400 * 1024,
+            })
+        );
+        assert!(parse_meminfo("MemTotal:       16000000 kB\n").is_err());
+        assert!(parse_meminfo("").is_err());
+        assert!(parse_meminfo(&full.replace("16000000", "0")).is_err());
     }
 
     #[test]
