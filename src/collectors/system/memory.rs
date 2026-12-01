@@ -18,10 +18,10 @@
 //! the free pages; before 0.40 it reported `available == free`, which understated what
 //! could be reclaimed.
 
-use crate::collectors::{Collected, Collector, blocking, host_system::LazySystem};
+use crate::collectors::{Collected, Collector, NO_LABELS, blocking, host_system::LazySystem};
 use anyhow::Result;
 use futures::future::BoxFuture;
-use prometheus::{IntGauge, Opts, Registry};
+use prometheus::{IntGaugeVec, Opts, Registry};
 use sqlx::MySqlPool;
 use std::sync::{Arc, Mutex};
 use sysinfo::MemoryRefreshKind;
@@ -46,13 +46,13 @@ fn to_i64(value: u64) -> i64 {
 /// - `mariadb_system_swap_free_bytes`
 #[derive(Clone)]
 pub struct MemoryCollector {
-    total: IntGauge,
-    available: IntGauge,
-    free: IntGauge,
-    used: IntGauge,
-    swap_total: IntGauge,
-    swap_used: IntGauge,
-    swap_free: IntGauge,
+    total: IntGaugeVec,
+    available: IntGaugeVec,
+    free: IntGaugeVec,
+    used: IntGaugeVec,
+    swap_total: IntGaugeVec,
+    swap_used: IntGaugeVec,
+    swap_free: IntGaugeVec,
     system: Arc<Mutex<LazySystem>>,
     /// Caps the collector at one in-flight blocking sample; see
     /// [`blocking::offload_coalesced`].
@@ -75,47 +75,68 @@ impl MemoryCollector {
     #[must_use]
     #[allow(clippy::expect_used)]
     pub fn new() -> Self {
-        let total = IntGauge::with_opts(Opts::new(
+        let total = IntGaugeVec::new(
+            Opts::new(
             "mariadb_system_memory_total_bytes",
             "Total physical memory on the host in bytes",
-        ))
+        ),
+            &NO_LABELS,
+        )
         .expect("mariadb_system_memory_total_bytes");
 
-        let available = IntGauge::with_opts(Opts::new(
+        let available = IntGaugeVec::new(
+            Opts::new(
             "mariadb_system_memory_available_bytes",
             "Memory available for new allocations without swapping in bytes \
              (free plus reclaimable memory)",
-        ))
+        ),
+            &NO_LABELS,
+        )
         .expect("mariadb_system_memory_available_bytes");
 
-        let free = IntGauge::with_opts(Opts::new(
+        let free = IntGaugeVec::new(
+            Opts::new(
             "mariadb_system_memory_free_bytes",
             "Unused physical memory on the host in bytes",
-        ))
+        ),
+            &NO_LABELS,
+        )
         .expect("mariadb_system_memory_free_bytes");
 
-        let used = IntGauge::with_opts(Opts::new(
+        let used = IntGaugeVec::new(
+            Opts::new(
             "mariadb_system_memory_used_bytes",
             "Used physical memory on the host in bytes",
-        ))
+        ),
+            &NO_LABELS,
+        )
         .expect("mariadb_system_memory_used_bytes");
 
-        let swap_total = IntGauge::with_opts(Opts::new(
+        let swap_total = IntGaugeVec::new(
+            Opts::new(
             "mariadb_system_swap_total_bytes",
             "Total swap space on the host in bytes",
-        ))
+        ),
+            &NO_LABELS,
+        )
         .expect("mariadb_system_swap_total_bytes");
 
-        let swap_used = IntGauge::with_opts(Opts::new(
+        let swap_used = IntGaugeVec::new(
+            Opts::new(
             "mariadb_system_swap_used_bytes",
             "Used swap space on the host in bytes",
-        ))
+        ),
+            &NO_LABELS,
+        )
         .expect("mariadb_system_swap_used_bytes");
 
-        let swap_free = IntGauge::with_opts(Opts::new(
+        let swap_free = IntGaugeVec::new(
+            Opts::new(
             "mariadb_system_swap_free_bytes",
             "Free swap space on the host in bytes",
-        ))
+        ),
+            &NO_LABELS,
+        )
         .expect("mariadb_system_swap_free_bytes");
 
         // The handle is created on first use and starts empty; only memory is ever
@@ -151,13 +172,21 @@ impl MemoryCollector {
 
         system.refresh_memory_specifics(MemoryRefreshKind::nothing().with_ram().with_swap());
 
-        self.total.set(to_i64(system.total_memory()));
-        self.available.set(to_i64(system.available_memory()));
-        self.free.set(to_i64(system.free_memory()));
-        self.used.set(to_i64(system.used_memory()));
-        self.swap_total.set(to_i64(system.total_swap()));
-        self.swap_used.set(to_i64(system.used_swap()));
-        self.swap_free.set(to_i64(system.free_swap()));
+        // A host always has memory: a total of 0 means the source could not be read (an
+        // unreadable /proc/meminfo reads as zeros), so nothing is published from it and the
+        // gauges keep their last values, absent until a first good sample.
+        if system.total_memory() == 0 {
+            warn!("host memory reads as 0 bytes; not publishing the memory gauges");
+            return;
+        }
+
+        self.total.with_label_values(&NO_LABELS).set(to_i64(system.total_memory()));
+        self.available.with_label_values(&NO_LABELS).set(to_i64(system.available_memory()));
+        self.free.with_label_values(&NO_LABELS).set(to_i64(system.free_memory()));
+        self.used.with_label_values(&NO_LABELS).set(to_i64(system.used_memory()));
+        self.swap_total.with_label_values(&NO_LABELS).set(to_i64(system.total_swap()));
+        self.swap_used.with_label_values(&NO_LABELS).set(to_i64(system.used_swap()));
+        self.swap_free.with_label_values(&NO_LABELS).set(to_i64(system.free_swap()));
 
         debug!(
             total_mb = system.total_memory() / 1024 / 1024,
@@ -247,13 +276,13 @@ mod tests {
         collector.collect_stats();
 
         assert!(
-            collector.total.get() > 0,
+            collector.total.with_label_values(&NO_LABELS).get() > 0,
             "total memory should be greater than zero"
         );
-        assert!(collector.available.get() >= 0);
-        assert!(collector.used.get() >= 0);
+        assert!(collector.available.with_label_values(&NO_LABELS).get() >= 0);
+        assert!(collector.used.with_label_values(&NO_LABELS).get() >= 0);
         assert!(
-            collector.used.get() <= collector.total.get(),
+            collector.used.with_label_values(&NO_LABELS).get() <= collector.total.with_label_values(&NO_LABELS).get(),
             "used memory cannot exceed total memory"
         );
     }
@@ -271,7 +300,7 @@ mod tests {
         for _ in 0..3 {
             collector.collect_stats();
         }
-        assert!(collector.total.get() > 0);
+        assert!(collector.total.with_label_values(&NO_LABELS).get() > 0);
     }
 
     #[test]

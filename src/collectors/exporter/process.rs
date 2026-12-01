@@ -1,7 +1,7 @@
-use crate::collectors::{Collected, Collector, blocking, host_system::LazySystem};
+use crate::collectors::{Collected, Collector, NO_LABELS, blocking, host_system::LazySystem};
 use anyhow::Result;
 use futures::future::BoxFuture;
-use prometheus::{Gauge, IntGauge, Opts, Registry};
+use prometheus::{Gauge, IntGauge, IntGaugeVec, Opts, Registry};
 use sqlx::MySqlPool;
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -15,7 +15,8 @@ pub struct ProcessCollector {
     cpu_cores: IntGauge,
     resident_memory_bytes: IntGauge,
     virtual_memory_bytes: IntGauge,
-    open_fds: IntGauge,
+    /// Zero-label vector: absent where the count cannot be read (off Linux), not `0`.
+    open_fds: IntGaugeVec,
     start_time_seconds: Gauge,
     system: Arc<Mutex<SystemState>>,
     pid: Pid,
@@ -67,10 +68,13 @@ impl ProcessCollector {
         ))
         .expect("mariadb_exporter_process_virtual_memory_bytes");
 
-        let open_fds = IntGauge::with_opts(Opts::new(
-            "mariadb_exporter_process_open_fds",
-            "Number of open file descriptors",
-        ))
+        let open_fds = IntGaugeVec::new(
+            Opts::new(
+                "mariadb_exporter_process_open_fds",
+                "Number of open file descriptors",
+            ),
+            &NO_LABELS,
+        )
         .expect("mariadb_exporter_process_open_fds");
 
         let start_time_seconds = Gauge::with_opts(Opts::new(
@@ -174,20 +178,14 @@ impl ProcessCollector {
             {
                 if let Ok(entries) = std::fs::read_dir(format!("/proc/{}/fd", self.pid)) {
                     let fd_count = i64::try_from(entries.count()).unwrap_or(0);
-                    self.open_fds.set(fd_count);
+                    self.open_fds.with_label_values(&NO_LABELS).set(fd_count);
                 }
-            }
-
-            #[cfg(not(target_os = "linux"))]
-            {
-                self.open_fds.set(0);
             }
 
             debug!(
                 cpu_percent = cpu,
                 rss_mb = rss / 1024 / 1024,
                 vsz_mb = vsz / 1024 / 1024,
-                fds = self.open_fds.get(),
                 "collected process metrics"
             );
         }
@@ -304,7 +302,7 @@ mod tests {
         let collector = ProcessCollector::new();
         collector.collect_stats();
 
-        let fd_count = collector.open_fds.get();
+        let fd_count = collector.open_fds.with_label_values(&NO_LABELS).get();
         assert!(fd_count >= 3);
         assert!(fd_count > 0);
     }

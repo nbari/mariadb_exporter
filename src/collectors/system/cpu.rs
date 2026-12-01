@@ -34,14 +34,15 @@
 //! number of schemas. Core counts (`mariadb_system_cpu_cores`,
 //! `mariadb_system_cpu_cores_physical`) let dashboards normalize load per core (a
 //! load of 8 saturates 1 core but is ~25% of 32 cores). Load average
-//! (`mariadb_system_load1/5/15`) comes from `sysinfo`.
+//! (`mariadb_system_load1/5/15`) comes from `/proc/loadavg` on Linux and from `sysinfo`
+//! elsewhere.
 
-use crate::collectors::{Collected, Collector, blocking};
+use crate::collectors::{Collected, Collector, NO_LABELS, blocking};
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use crate::collectors::i64_to_f64;
 use anyhow::Result;
 use futures::future::BoxFuture;
-use prometheus::{CounterVec, Gauge, IntGauge, Opts, Registry};
+use prometheus::{CounterVec, GaugeVec, IntGauge, Opts, Registry};
 use sqlx::MySqlPool;
 use std::collections::{HashMap, HashSet};
 use std::sync::{
@@ -277,6 +278,40 @@ fn read_cpu_times() -> Vec<CoreTimes> {
     Vec::new()
 }
 
+/// Parses the three load averages from `/proc/loadavg` (`"0.52 0.58 0.59 1/467 1234"`).
+///
+/// `None` unless all three parse: an empty file, which is what a masked `/proc/loadavg`
+/// reads as, is not a load of zero.
+#[cfg(any(target_os = "linux", test))]
+fn parse_loadavg(contents: &str) -> Option<(f64, f64, f64)> {
+    let mut fields = contents.split_whitespace().map(str::parse::<f64>);
+    match (fields.next(), fields.next(), fields.next()) {
+        (Some(Ok(one)), Some(Ok(five)), Some(Ok(fifteen))) => Some((one, five, fifteen)),
+        _ => None,
+    }
+}
+
+/// Reads the host load averages. `Ok(None)` where the platform has none.
+///
+/// Linux reads `/proc/loadavg` itself: `sysinfo` turns an empty or unreadable file into a
+/// load of zero, which would be published as a measurement.
+#[cfg(target_os = "linux")]
+fn read_load_average() -> Result<Option<(f64, f64, f64)>> {
+    let contents = std::fs::read_to_string("/proc/loadavg")?;
+    parse_loadavg(&contents)
+        .map(Some)
+        .ok_or_else(|| anyhow::anyhow!("/proc/loadavg holds no load averages: {contents:?}"))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn read_load_average() -> Result<Option<(f64, f64, f64)>> {
+    match System::load_average() {
+        Ok(load) => Ok(Some((load.one, load.five, load.fifteen))),
+        Err(sysinfo::Error::Unsupported) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// Exposes host CPU counters, core counts, and load average.
 ///
 /// **Counter (cumulative seconds):**
@@ -292,9 +327,9 @@ pub struct CpuCollector {
     cpu_seconds: CounterVec,
     cpu_cores: IntGauge,
     cpu_cores_physical: IntGauge,
-    load1: Gauge,
-    load5: Gauge,
-    load15: Gauge,
+    load1: GaugeVec,
+    load5: GaugeVec,
+    load15: GaugeVec,
     /// Last raw OS values by CPU and mode. Exported counters advance only by
     /// positive deltas so kernel accounting regressions cannot create spikes.
     raw_cpu_seconds: Arc<Mutex<HashMap<String, HashMap<&'static str, f64>>>>,
@@ -335,20 +370,29 @@ impl CpuCollector {
                 "Number of physical CPU cores on the host",
             ))
             .expect("mariadb_system_cpu_cores_physical"),
-            load1: Gauge::with_opts(Opts::new(
-                "mariadb_system_load1",
-                "Host load average over the last 1 minute",
-            ))
+            load1: GaugeVec::new(
+                Opts::new(
+                    "mariadb_system_load1",
+                    "Host load average over the last 1 minute",
+                ),
+                &NO_LABELS,
+            )
             .expect("mariadb_system_load1"),
-            load5: Gauge::with_opts(Opts::new(
-                "mariadb_system_load5",
-                "Host load average over the last 5 minutes",
-            ))
+            load5: GaugeVec::new(
+                Opts::new(
+                    "mariadb_system_load5",
+                    "Host load average over the last 5 minutes",
+                ),
+                &NO_LABELS,
+            )
             .expect("mariadb_system_load5"),
-            load15: Gauge::with_opts(Opts::new(
-                "mariadb_system_load15",
-                "Host load average over the last 15 minutes",
-            ))
+            load15: GaugeVec::new(
+                Opts::new(
+                    "mariadb_system_load15",
+                    "Host load average over the last 15 minutes",
+                ),
+                &NO_LABELS,
+            )
             .expect("mariadb_system_load15"),
             raw_cpu_seconds: Arc::new(Mutex::new(HashMap::new())),
             unsupported_warned: Arc::new(AtomicBool::new(false)),
@@ -365,16 +409,16 @@ impl CpuCollector {
     }
 
     /// Publishes the load averages. When they cannot be read the gauges keep their last
-    /// values; a platform without load averages says so and is not worth a warning per
-    /// scrape.
+    /// values, and stay absent until a first good read; a platform without load averages
+    /// says so and is not worth a warning per scrape.
     fn update_load(&self) {
-        match System::load_average() {
-            Ok(load) => {
-                self.load1.set(load.one);
-                self.load5.set(load.five);
-                self.load15.set(load.fifteen);
+        match read_load_average() {
+            Ok(Some((one, five, fifteen))) => {
+                self.load1.with_label_values(&NO_LABELS).set(one);
+                self.load5.with_label_values(&NO_LABELS).set(five);
+                self.load15.with_label_values(&NO_LABELS).set(fifteen);
             }
-            Err(sysinfo::Error::Unsupported) => {}
+            Ok(None) => {}
             Err(error) => warn!(error = %error, "failed to read host load average"),
         }
     }
@@ -580,6 +624,17 @@ impl Collector for CpuCollector {
 mod tests {
     use super::*;
 
+    #[test]
+    fn loadavg_parses_only_a_complete_reading() {
+        assert_eq!(
+            parse_loadavg("0.52 0.58 0.59 1/467 1234\n"),
+            Some((0.52, 0.58, 0.59))
+        );
+        assert_eq!(parse_loadavg(""), None, "a masked /proc/loadavg reads empty");
+        assert_eq!(parse_loadavg("0.52 0.58"), None);
+        assert_eq!(parse_loadavg("a b c"), None);
+    }
+
     fn core_times(cpu: &str, user: f64, idle: f64) -> CoreTimes {
         CoreTimes {
             cpu: cpu.to_owned(),
@@ -734,9 +789,9 @@ mod tests {
 
         assert!(collector.cpu_cores.get() >= 1);
         assert!(collector.cpu_cores_physical.get() >= 1);
-        assert!(collector.load1.get() >= 0.0);
-        assert!(collector.load5.get() >= 0.0);
-        assert!(collector.load15.get() >= 0.0);
+        assert!(collector.load1.with_label_values(&NO_LABELS).get() >= 0.0);
+        assert!(collector.load5.with_label_values(&NO_LABELS).get() >= 0.0);
+        assert!(collector.load15.with_label_values(&NO_LABELS).get() >= 0.0);
     }
 
     #[cfg(target_os = "linux")]

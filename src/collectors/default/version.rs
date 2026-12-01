@@ -1,7 +1,7 @@
-use crate::collectors::{Collected, Collector, blocking, util::normalize_mariadb_version};
+use crate::collectors::{Collected, Collector, NO_LABELS, blocking, util::normalize_mariadb_version};
 use anyhow::{Result, anyhow};
 use futures::future::BoxFuture;
-use prometheus::{IntGauge, IntGaugeVec, Opts, Registry};
+use prometheus::{IntGaugeVec, Opts, Registry};
 use sqlx::MySqlPool;
 use std::sync::{
     Arc,
@@ -16,7 +16,7 @@ use tracing_futures::Instrument as _;
 pub struct VersionCollector {
     mariadb_version_info: IntGaugeVec,
     mariadb_version_num: IntGaugeVec,
-    system_memory_total_bytes: IntGauge,
+    system_memory_total_bytes: IntGaugeVec,
     /// Set once the host's total memory has been read; it never changes afterwards.
     total_memory_read: Arc<AtomicBool>,
     /// Caps the one-time host memory read at one in-flight blocking task.
@@ -26,20 +26,24 @@ pub struct VersionCollector {
 /// Reads the host's total RAM. Only RAM is refreshed: `System::new_all()` would walk
 /// every process, disk and network interface on the host just to read one number.
 ///
-/// Blocking: run it through [`blocking::offload_coalesced`]. `None` means `sysinfo` has no
-/// handle on this platform, which will not change while the process runs.
-fn read_host_total_memory() -> Option<u64> {
+/// Blocking: run it through [`blocking::offload_coalesced`]. `Ok(None)` means `sysinfo`
+/// has no handle on this platform, which will not change while the process runs; `Err` a
+/// read that may work next time (a total of 0 is what an unreadable /proc/meminfo gives).
+fn read_host_total_memory() -> Result<Option<u64>, &'static str> {
     match System::new() {
         Ok(mut system) => {
             system.refresh_memory_specifics(MemoryRefreshKind::nothing().with_ram());
-            Some(system.total_memory())
+            match system.total_memory() {
+                0 => Err("host memory reads as 0 bytes"),
+                total => Ok(Some(total)),
+            }
         }
         Err(error) => {
             warn!(
                 error = %error,
-                "host system information is unavailable; total memory is reported as 0"
+                "host system information is unavailable; total memory is not reported"
             );
-            None
+            Ok(None)
         }
     }
 }
@@ -76,10 +80,14 @@ impl VersionCollector {
         )
         .expect("valid mariadb_version_num metric opts");
 
-        let system_memory_total_bytes = IntGauge::with_opts(Opts::new(
-            "mariadb_exporter_system_memory_total_bytes",
-            "Total system memory in bytes",
-        ))
+        // Zero-label vector: absent until a real total has been read, never a default 0.
+        let system_memory_total_bytes = IntGaugeVec::new(
+            Opts::new(
+                "mariadb_exporter_system_memory_total_bytes",
+                "Total system memory in bytes",
+            ),
+            &NO_LABELS,
+        )
         .expect("mariadb_exporter_system_memory_total_bytes");
 
         Self {
@@ -191,12 +199,16 @@ impl Collector for VersionCollector {
                 )
                 .await
                 {
-                    Ok(Some(total)) => {
+                    Ok(Some(Ok(total))) => {
                         if let Some(total) = total {
                             self.system_memory_total_bytes
+                                .with_label_values(&NO_LABELS)
                                 .set(i64::try_from(total).unwrap_or(i64::MAX));
                         }
                         self.total_memory_read.store(true, Ordering::Release);
+                    }
+                    Ok(Some(Err(reason))) => {
+                        debug!(reason, "host total memory unreadable; trying again next scrape");
                     }
                     Ok(None) => {}
                     Err(error) => {

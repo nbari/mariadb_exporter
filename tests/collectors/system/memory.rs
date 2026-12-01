@@ -22,6 +22,18 @@ async fn test_memory_collector_registers_without_error() -> Result<()> {
     let registry = Registry::new();
 
     collector.register_metrics(&registry)?;
+    // The gauges are zero-label vectors, absent until a real sample (never a default 0),
+    // so nothing is gathered until the first collection.
+    assert!(
+        registry
+            .gather()
+            .iter()
+            .all(|f| !f.name().starts_with("mariadb_system_memory")),
+        "no memory gauge before the first sample"
+    );
+    let pool = common::create_test_pool().await?;
+    collector.collect(&pool).await?;
+    pool.close().await;
 
     for name in [
         "mariadb_system_memory_total_bytes",
