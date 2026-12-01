@@ -1,28 +1,14 @@
-use crate::collectors::util::{
-    DeniedOnce, ER_PARSE_ERROR, QueryFailure, classify_query_error, mysql_error_number,
+use crate::collectors::replication::replica_status::{
+    ReplicaStatusOutcome, query_replica_status_rows,
 };
+use crate::collectors::util::DeniedOnce;
 use crate::collectors::{Collected, Collector, NO_LABELS};
-use anyhow::{Result, anyhow};
+use anyhow::Result;
 use futures::future::BoxFuture;
 use prometheus::{IntGaugeVec, Opts, Registry};
 use sqlx::mysql::MySqlRow;
 use sqlx::{MySqlPool, Row};
-use tracing::{debug, info_span, instrument};
-use tracing_futures::Instrument as _;
-
-// Keep query semantics aligned with upstream mysqld_exporter:
-// try old/new forms and lock-free suffixes where supported.
-const REPLICA_STATUS_QUERY_CANDIDATES: &[&str] = &[
-    "SHOW ALL SLAVES STATUS",
-    "SHOW ALL SLAVES STATUS NONBLOCKING",
-    "SHOW ALL SLAVES STATUS NOLOCK",
-    "SHOW SLAVE STATUS",
-    "SHOW SLAVE STATUS NONBLOCKING",
-    "SHOW SLAVE STATUS NOLOCK",
-    "SHOW REPLICA STATUS",
-    "SHOW REPLICA STATUS NONBLOCKING",
-    "SHOW REPLICA STATUS NOLOCK",
-];
+use tracing::{debug, instrument};
 
 /// Default-on replication summary (`mariadb_slave_status_*`).
 ///
@@ -36,14 +22,6 @@ pub struct ReplicationCollector {
     sql_running: IntGaugeVec,
     io_running: IntGaugeVec,
     denied: DeniedOnce,
-}
-
-/// Result of probing the supported `SHOW ... STATUS` statement forms.
-enum ReplicaStatusOutcome {
-    /// A statement form succeeded. An empty vector is a valid "not a replica" answer.
-    Rows(Vec<MySqlRow>),
-    /// No form could be read: either the server supports none of them or access was denied.
-    Unavailable { denied: Option<sqlx::Error> },
 }
 
 impl ReplicationCollector {
@@ -151,60 +129,6 @@ impl ReplicationCollector {
         )
     }
 
-    async fn query_replica_status_rows(pool: &MySqlPool) -> Result<ReplicaStatusOutcome> {
-        let mut had_empty_success = false;
-        let mut denied: Option<sqlx::Error> = None;
-        let mut fault: Option<sqlx::Error> = None;
-
-        for query in REPLICA_STATUS_QUERY_CANDIDATES {
-            let span = info_span!(
-                "db.query",
-                db.system = "mysql",
-                db.operation = "SHOW",
-                db.statement = *query,
-                otel.kind = "client"
-            );
-
-            match sqlx::query(*query).fetch_all(pool).instrument(span).await {
-                Ok(rows) => {
-                    if rows.is_empty() {
-                        had_empty_success = true;
-                        continue;
-                    }
-                    return Ok(ReplicaStatusOutcome::Rows(rows));
-                }
-                Err(e) => {
-                    // This loop is a capability probe over statement *forms*: a parse error
-                    // only means "this server does not know this spelling", so it is treated
-                    // as an absent form rather than as a fault in our own SQL.
-                    if mysql_error_number(&e) == Some(ER_PARSE_ERROR) {
-                        debug!(query, error = %e, "replica status query form not supported");
-                        continue;
-                    }
-                    match classify_query_error(&e) {
-                        QueryFailure::Absent => {
-                            debug!(query, error = %e, "replica status source not available");
-                        }
-                        QueryFailure::Denied => {
-                            debug!(query, error = %e, "replica status not permitted");
-                            denied = Some(e);
-                        }
-                        QueryFailure::Fault => fault = Some(e),
-                    }
-                }
-            }
-        }
-
-        if had_empty_success {
-            return Ok(ReplicaStatusOutcome::Rows(Vec::new()));
-        }
-
-        if let Some(e) = fault {
-            return Err(anyhow!("all replica status query forms failed: {e}"));
-        }
-
-        Ok(ReplicaStatusOutcome::Unavailable { denied })
-    }
 }
 
 impl Default for ReplicationCollector {
@@ -228,7 +152,7 @@ impl Collector for ReplicationCollector {
     #[instrument(skip(self, pool), level = "info", err, fields(collector = "replication_summary", otel.kind = "internal"))]
     fn collect_once<'a>(&'a self, pool: &'a MySqlPool) -> BoxFuture<'a, Result<Collected>> {
         Box::pin(async move {
-            let rows = match Self::query_replica_status_rows(pool).await? {
+            let rows = match query_replica_status_rows(pool).await? {
                 ReplicaStatusOutcome::Rows(rows) => rows,
                 ReplicaStatusOutcome::Unavailable { denied } => {
                     if let Some(e) = denied {

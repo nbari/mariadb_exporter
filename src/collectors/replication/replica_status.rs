@@ -13,7 +13,7 @@ use tracing_futures::Instrument as _;
 
 // Keep query semantics aligned with upstream mysqld_exporter:
 // try old/new forms and lock-free suffixes where supported.
-const REPLICA_STATUS_QUERY_CANDIDATES: &[&str] = &[
+pub(crate) const REPLICA_STATUS_QUERY_CANDIDATES: &[&str] = &[
     "SHOW ALL SLAVES STATUS",
     "SHOW ALL SLAVES STATUS NONBLOCKING",
     "SHOW ALL SLAVES STATUS NOLOCK",
@@ -65,7 +65,9 @@ struct ReplicaChannelStatus {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct AggregatedReplicaStatus {
     relay_log_space: i64,
-    relay_log_pos: i64,
+    /// `None` with several channels: positions in different relay logs do not compare,
+    /// so only the per-channel series carry them.
+    relay_log_pos: Option<i64>,
     seconds_behind_master: i64,
     io_running: i64,
     sql_running: i64,
@@ -405,9 +407,12 @@ impl ReplicaStatusCollector {
         self.relay_log_space
             .with_label_values(&NO_LABELS)
             .set(aggregate.relay_log_space);
-        self.relay_log_pos
-            .with_label_values(&NO_LABELS)
-            .set(aggregate.relay_log_pos);
+        match aggregate.relay_log_pos {
+            Some(position) => self.relay_log_pos.with_label_values(&NO_LABELS).set(position),
+            None => {
+                let _ = self.relay_log_pos.remove_label_values(&NO_LABELS);
+            }
+        }
         self.seconds_behind_master
             .with_label_values(&NO_LABELS)
             .set(aggregate.seconds_behind_master);
@@ -482,7 +487,7 @@ impl Collector for ReplicaStatusCollector {
 }
 
 /// Result of probing the supported `SHOW ... STATUS` statement forms.
-enum ReplicaStatusOutcome {
+pub(crate) enum ReplicaStatusOutcome {
     /// A statement form succeeded. An empty vector is a valid "not a replica" answer.
     Rows(Vec<MySqlRow>),
     /// No form could be read: either the server supports none of them or access was denied.
@@ -499,8 +504,14 @@ fn gauge_by_channel(name: &str, help: &str, labels: &[&str]) -> IntGaugeVec {
     IntGaugeVec::new(Opts::new(name, help), labels).expect("valid channel replication metric")
 }
 
-async fn query_replica_status_rows(pool: &MySqlPool) -> Result<ReplicaStatusOutcome> {
-    let mut had_empty_success = false;
+/// Reads replica status with the first statement form this server accepts.
+///
+/// Shared by the default replication summary and the `replication` collector. The first
+/// form that succeeds is authoritative, even with no rows: `SHOW ALL SLAVES STATUS` covers
+/// every connection, so an empty answer means "not a replica" and the remaining spellings
+/// would only repeat it. Before, a non-replica ran all nine forms on every scrape, six of
+/// them parse errors.
+pub(crate) async fn query_replica_status_rows(pool: &MySqlPool) -> Result<ReplicaStatusOutcome> {
     let mut denied: Option<sqlx::Error> = None;
     let mut fault: Option<sqlx::Error> = None;
 
@@ -514,13 +525,7 @@ async fn query_replica_status_rows(pool: &MySqlPool) -> Result<ReplicaStatusOutc
         );
 
         match sqlx::query(*query).fetch_all(pool).instrument(span).await {
-            Ok(rows) => {
-                if rows.is_empty() {
-                    had_empty_success = true;
-                    continue;
-                }
-                return Ok(ReplicaStatusOutcome::Rows(rows));
-            }
+            Ok(rows) => return Ok(ReplicaStatusOutcome::Rows(rows)),
             Err(e) => {
                 // This loop is a capability probe over statement *forms*: a parse error only
                 // means "this server does not know this spelling", so it is treated as an
@@ -543,10 +548,6 @@ async fn query_replica_status_rows(pool: &MySqlPool) -> Result<ReplicaStatusOutc
         }
     }
 
-    if had_empty_success {
-        return Ok(ReplicaStatusOutcome::Rows(Vec::new()));
-    }
-
     if let Some(e) = fault {
         return Err(anyhow!("all replica status query forms failed: {e}"));
     }
@@ -561,7 +562,7 @@ fn parse_channel_status(row: &MySqlRow) -> ReplicaChannelStatus {
         channel_name,
         connection_name,
         relay_log_space: parse_i64_from_columns(row, &["Relay_Log_Space"]).unwrap_or_default(),
-        relay_log_pos: parse_i64_from_columns(row, &["Exec_Master_Log_Pos", "Exec_Source_Log_Pos"])
+        relay_log_pos: parse_i64_from_columns(row, &["Relay_Log_Pos"])
             .unwrap_or_default(),
         seconds_behind_master: parse_i64_from_columns(
             row,
@@ -602,7 +603,6 @@ fn parse_channel_labels(row: &MySqlRow) -> (String, String) {
 
 fn aggregate_channel_statuses(channels: &[ReplicaChannelStatus]) -> AggregatedReplicaStatus {
     let mut relay_log_space = 0_i64;
-    let mut relay_log_pos = 0_i64;
     let mut seconds_behind_master: Option<i64> = None;
     let mut io_running = true;
     let mut sql_running = true;
@@ -613,7 +613,6 @@ fn aggregate_channel_statuses(channels: &[ReplicaChannelStatus]) -> AggregatedRe
 
     for channel in channels {
         relay_log_space = relay_log_space.saturating_add(channel.relay_log_space);
-        relay_log_pos = relay_log_pos.max(channel.relay_log_pos);
         if let Some(lag) = channel.seconds_behind_master {
             seconds_behind_master = Some(seconds_behind_master.map_or(lag, |current| current.max(lag)));
         }
@@ -635,7 +634,10 @@ fn aggregate_channel_statuses(channels: &[ReplicaChannelStatus]) -> AggregatedRe
 
     AggregatedReplicaStatus {
         relay_log_space,
-        relay_log_pos,
+        relay_log_pos: match channels {
+            [only] => Some(only.relay_log_pos),
+            _ => None,
+        },
         seconds_behind_master: seconds_behind_master.unwrap_or(-1),
         io_running: i64::from(io_running),
         sql_running: i64::from(sql_running),
@@ -794,7 +796,13 @@ mod tests {
 
         let aggregate = aggregate_channel_statuses(&channels);
         assert_eq!(aggregate.relay_log_space, 55);
-        assert_eq!(aggregate.relay_log_pos, 100);
+        assert_eq!(aggregate.relay_log_pos, None, "positions of different relay logs");
+        let first = channels.first().map(|channel| channel.relay_log_pos);
+        assert_eq!(
+            aggregate_channel_statuses(channels.get(..1).unwrap_or_default()).relay_log_pos,
+            first,
+            "a single channel keeps its position"
+        );
         assert_eq!(aggregate.seconds_behind_master, 8);
         assert_eq!(aggregate.io_running, 0);
         assert_eq!(aggregate.sql_running, 0);
