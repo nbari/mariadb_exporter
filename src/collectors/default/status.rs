@@ -2,7 +2,7 @@ use crate::collectors::{Collected, Collector, NO_LABELS};
 use anyhow::Result;
 use futures::future::BoxFuture;
 use prometheus::{IntCounterVec, IntGaugeVec, Opts, Registry};
-use sqlx::{MySqlPool, Row};
+use sqlx::MySqlPool;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -1100,28 +1100,23 @@ impl Collector for StatusCollector {
     #[instrument(skip(self, pool), level = "info", err, fields(collector = "status", otel.kind = "internal"))]
     fn collect_once<'a>(&'a self, pool: &'a MySqlPool) -> BoxFuture<'a, Result<Collected>> {
         Box::pin(async move {
+            // SHOW rather than information_schema.global_status: MySQL 5.7 disables that
+            // table by default and 8.0 removed it, while SHOW works everywhere.
             let status_span = info_span!(
                 "db.query",
                 db.system = "mysql",
-                db.operation = "SELECT",
-                db.statement = "SELECT VARIABLE_NAME, VARIABLE_VALUE FROM information_schema.global_status",
+                db.operation = "SHOW",
+                db.statement = "SHOW GLOBAL STATUS",
                 otel.kind = "client"
             );
-            let status_rows = sqlx::query(
-                "SELECT VARIABLE_NAME, VARIABLE_VALUE FROM information_schema.global_status",
-            )
-            .fetch_all(pool)
-            .instrument(status_span)
-            .await?;
+            let status_rows = sqlx::query_as::<_, (String, String)>("SHOW GLOBAL STATUS")
+                .fetch_all(pool)
+                .instrument(status_span)
+                .await?;
 
             let status_map: HashMap<String, String> = status_rows
                 .into_iter()
-                .filter_map(|row| {
-                    let name: Option<String> = row.try_get("VARIABLE_NAME").ok();
-                    let val: Option<String> = row.try_get("VARIABLE_VALUE").ok();
-                    name.zip(val)
-                        .map(|(n, v)| (n.to_ascii_uppercase(), v))
-                })
+                .map(|(name, value)| (name.to_ascii_uppercase(), value))
                 .collect();
 
             self.collect_global_status(&status_map);
@@ -1131,12 +1126,12 @@ impl Collector for StatusCollector {
             let vars_span = info_span!(
                 "db.query",
                 db.system = "mysql",
-                db.operation = "SELECT",
-                db.statement = "SELECT VARIABLE_NAME, VARIABLE_VALUE FROM information_schema.global_variables WHERE VARIABLE_NAME IN ('have_ssl','have_openssl','performance_schema','innodb_buffer_pool_size','max_connections')",
+                db.operation = "SHOW",
+                db.statement = "SHOW GLOBAL VARIABLES WHERE Variable_name IN ('have_ssl','have_openssl','performance_schema','innodb_buffer_pool_size','max_connections')",
                 otel.kind = "client"
             );
-            let vars_rows = sqlx::query(
-                "SELECT VARIABLE_NAME, VARIABLE_VALUE FROM information_schema.global_variables WHERE VARIABLE_NAME IN ('have_ssl','have_openssl','performance_schema','innodb_buffer_pool_size','max_connections')",
+            let vars_rows = sqlx::query_as::<_, (String, String)>(
+                "SHOW GLOBAL VARIABLES WHERE Variable_name IN ('have_ssl','have_openssl','performance_schema','innodb_buffer_pool_size','max_connections')",
             )
             .fetch_all(pool)
             .instrument(vars_span)
@@ -1144,11 +1139,7 @@ impl Collector for StatusCollector {
 
             let vars_map: HashMap<String, String> = vars_rows
                 .into_iter()
-                .filter_map(|row| {
-                    let name: Option<String> = row.try_get("VARIABLE_NAME").ok();
-                    let val: Option<String> = row.try_get("VARIABLE_VALUE").ok();
-                    name.zip(val).map(|(n, v)| (n.to_ascii_lowercase(), v))
-                })
+                .map(|(name, value)| (name.to_ascii_lowercase(), value))
                 .collect();
 
             self.collect_variables(&vars_map);
