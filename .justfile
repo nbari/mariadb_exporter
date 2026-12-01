@@ -27,8 +27,8 @@ test: clippy fmt
     scripts/setup-local-test-db.sh || (echo "❌ Test database setup failed. Fix the issues above before running tests." && exit 1); \
   fi
   @echo "🔧 Using local test database (honoring a pre-set MARIADB_EXPORTER_DSN)..."
-  MARIADB_EXPORTER_DSN="${MARIADB_EXPORTER_DSN:-mysql://root@127.0.0.1:3306/mysql}" cargo test --locked -- --nocapture
-  MARIADB_EXPORTER_DSN="${MARIADB_EXPORTER_DSN:-mysql://root@127.0.0.1:3306/mysql}" cargo test --locked --features telemetry -- --nocapture
+  MARIADB_EXPORTER_DSN="${MARIADB_EXPORTER_DSN:-mysql://root:root@127.0.0.1:3306/mysql}" cargo test --locked -- --nocapture
+  MARIADB_EXPORTER_DSN="${MARIADB_EXPORTER_DSN:-mysql://root:root@127.0.0.1:3306/mysql}" cargo test --locked --features telemetry -- --nocapture
 
 # Linting
 clippy:
