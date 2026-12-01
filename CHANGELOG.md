@@ -5,11 +5,41 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-**From 0.12.0 on, the notes for each version are on its
+**After 0.12.0, the notes for each version are on its
 [GitHub release](https://github.com/nbari/mariadb_exporter/releases)**: the release
 workflow writes them from the commit subjects since the previous release, so they always
 match what shipped (see [RELEASING.md](RELEASING.md)). This file keeps the history up to
-0.11.0.
+0.12.0.
+
+## [0.12.0] - 2026-12-01
+
+### Changed
+- **Top statement digests are labelled by hash.** `mariadb_perf_schema_digest_latency_seconds{digest}` now carries the 32-character `DIGEST` hash instead of the statement text, which could be a kilobyte long and started a new series for every statement entering the top 5. The new `mariadb_perf_schema_digest_info{digest, schema, digest_text}` carries the text, truncated to 120 characters. Queries that matched `digest` against SQL text must join on the info metric; the dashboard's Top Statement Digests panel now does, and shows the text.
+- **`mariadb_ssl_server_configured` comes from `@@have_ssl`.** It used to read the exporter's own session, so a plaintext or Unix-socket DSN reported TLS as off on a server that has it, and dropped the certificate expiry. The TLS version, cipher and certificate dates still describe the exporter's connection: they need a TLS DSN (`ssl-mode=REQUIRED`) and are absent, not zero, without one. On MySQL 8.4, which has no `@@have_ssl`, only the server gauge is absent.
+- **`performance_schema` metrics are published only while their source collects.** The statements and locks collectors skip when `performance_schema` is off (the MariaDB default), when `global_instrumentation` or `statements_digest` is off, or when `performance_schema_digests_size` is 0, instead of publishing zeros from empty or frozen tables. `mariadb_perf_schema_metadata_lock_count` needs the metadata lock instrument, which is off by default (`performance_schema_instrument='wait/lock/metadata/sql/mdl=ON'`).
+- **Query response time buckets are published only where the plugin can state them.** `le="0.1"`, `"1.0"` and `"10.0"` appear only where the plugin has a boundary at exactly that bound (all three with the default `query_response_time_range_base = 10`); `+Inf` and `_count` now include queries slower than the top bound; `_sum` adds the plugin's measured `TOTAL` and is omitted while slow queries report no time; the histogram disappears while `query_response_time_stats` is off.
+- **Host gauges are absent when the host cannot be read**, instead of 0: load averages (read from `/proc/loadavg` on Linux), host memory (read once from `/proc/meminfo` on Linux, and only when complete), `mariadb_exporter_system_memory_total_bytes`, and the exporter's FD count off Linux. On FreeBSD, `mariadb_system_memory_available_bytes` now includes inactive and cache pages (sysinfo 0.40).
+- Adaptive hash index totals come from the `Innodb_adaptive_hash_*` status counters; the status document only prints per-second rates, which never parsed. The semaphore series appear only when the server reports them (not since 10.6), and `mariadb_innodb_semaphore_wait_time_ms_total` only while threads are waiting; its HELP now says it describes current waits.
+- `mariadb_replica_relay_log_pos` reads `Relay_Log_Pos` (it read `Exec_Master_Log_Pos`), is absent on a server that is not a replica, and the label-less series is published only for a single channel.
+- `--version` prints rustc's format, `mariadb_exporter 0.12.0 (sha 2026-12-01)`, with `telemetry: enabled|disabled` on a second line. `-V` prints the version alone.
+- Every pooled connection caps `max_statement_time` and `lock_wait_timeout` at `--scrape.timeout-ms`, keeping any stricter inherited limit, so an aborted scrape no longer leaves a server thread waiting on a lock for up to a day.
+- The server version is re-read on every scrape, so an in-place upgrade is followed without a restart.
+- Global status and variables are read with `SHOW GLOBAL STATUS` / `SHOW GLOBAL VARIABLES`, which also work on MySQL 5.7 and 8.x.
+- Dependencies: sysinfo 0.40, built 0.9, nix 0.32, toml 1.2; chrono replaced by jiff (chrono is unmaintained, RUSTSEC-2026-0543); SQLx without its unused default features.
+
+### Fixed
+- `--help` printed the password from `MARIADB_EXPORTER_DSN`.
+- `--exclude-databases` was parsed but never applied. It now filters table sizes and top digests, matching names exactly and case-sensitively.
+- `mariadb_perf_schema_table_lock_waits` was never published: it queried a table MariaDB does not have.
+- The exporter's own process metrics refreshed every process on the host each scrape, and the version collector scanned the whole host at startup to read total memory.
+- The status collector could publish status families while failing on the variables read.
+- The replica status probe ran all nine statement forms on a non-replica every scrape; the first form that answers is now authoritative.
+- The helper scripts printed the DSN with its password.
+
+### Release and development
+- Releases follow [RELEASING.md](RELEASING.md), shared with cron-when: `just bump` on `sandbox`, CI OK on `develop`, then `just release`, which builds, verifies and publishes the GitHub release, the crate (Trusted Publishing) and the multi-architecture image, and fast-forwards `main`. Release artifacts never include telemetry. The image keeps `latest`, `X.Y` and `X` following the newest release.
+- Tests refuse a database that is not local (devcontainer opt-in: `MARIADB_EXPORTER_TEST_ALLOW_NONLOCAL=1`), and container tests fail instead of skipping under `CI=true` or `MARIADB_EXPORTER_REQUIRE_TESTCONTAINERS=1`.
+- Added `AI_POLICY.md`.
 
 ## [0.11.0]
 
