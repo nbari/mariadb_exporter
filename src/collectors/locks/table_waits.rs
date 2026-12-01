@@ -81,7 +81,7 @@ impl Collector for TableLockWaitsCollector {
                 otel.kind = "client"
             );
 
-            // MariaDB has no `table_lock_waits_summary_global` (MySQL does not either), so
+            // MariaDB has no `table_lock_waits_summary_global`, so
             // the global total is the sum over the per-table summary. The column is
             // UNSIGNED, which SQLx refuses to decode as `i64`.
             let result: Result<u64, sqlx::Error> = sqlx::query_scalar(

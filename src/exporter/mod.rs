@@ -134,8 +134,8 @@ pub fn connect_pool(dsn: &SecretString, scrape_timeout: Duration) -> Result<sqlx
 /// can hold a server thread, not the scrape as a whole. The server checks it at execution
 /// checkpoints, so it is a best-effort limit.
 ///
-/// Never fails the connection: a server that lacks one of the variables (`MySQL` has no
-/// `max_statement_time`) or refuses it still serves metrics, just without that bound.
+/// Never fails the connection: a server, or a proxy in front of it, that refuses one of the
+/// statements still serves metrics, just without that bound.
 async fn apply_session_bounds(conn: &mut sqlx::MySqlConnection, scrape_timeout: Duration) {
     let statement_seconds = scrape_timeout.as_secs_f64();
     // `lock_wait_timeout` takes whole seconds, at least one.

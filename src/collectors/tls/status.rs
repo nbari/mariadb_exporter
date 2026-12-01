@@ -159,8 +159,8 @@ impl SslStatusCollector {
             otel.kind = "client"
         );
         // `YES` when the server accepts TLS, `DISABLED` when it was built with TLS but has
-        // it switched off, `NO` without TLS support. `MySQL` 8.4 removed the variable; then
-        // the server-wide answer is unknown, but the session values are still readable.
+        // it switched off, `NO` without TLS support. If it cannot be read, the server-wide
+        // answer is unknown, but the session values are still readable.
         let have_ssl = match sqlx::query_scalar::<_, String>("SELECT @@have_ssl")
             .fetch_one(&mut *conn)
             .instrument(span)

@@ -1100,8 +1100,8 @@ impl Collector for StatusCollector {
     #[instrument(skip(self, pool), level = "info", err, fields(collector = "status", otel.kind = "internal"))]
     fn collect_once<'a>(&'a self, pool: &'a MySqlPool) -> BoxFuture<'a, Result<Collected>> {
         Box::pin(async move {
-            // SHOW rather than information_schema.global_status: MySQL 5.7 disables that
-            // table by default and 8.0 removed it, while SHOW works everywhere.
+            // The documented server statement; it returns the same rows as
+            // information_schema.GLOBAL_STATUS.
             let status_span = info_span!(
                 "db.query",
                 db.system = "mysql",
