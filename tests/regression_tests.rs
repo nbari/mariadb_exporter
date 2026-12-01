@@ -59,12 +59,19 @@ async fn regression_statements_type_safety() -> Result<()> {
     // because we no longer swallow errors in the collector.
     collector.collect(&pool).await?;
 
+    // With performance_schema off (the stock image, as in CI) the collector skips and
+    // publishes nothing; the decoding this test guards only runs when it is on.
+    let enabled: i64 = sqlx::query_scalar("SELECT @@performance_schema")
+        .fetch_one(&pool)
+        .await?;
     let metrics = registry.gather();
-    assert!(
-        metrics
-            .iter()
-            .any(|m| m.name().starts_with("mariadb_perf_schema_digest")),
-        "Statements metrics should be present in the registry"
+    let published = metrics
+        .iter()
+        .any(|m| m.name().starts_with("mariadb_perf_schema_digest"));
+    assert_eq!(
+        published,
+        enabled != 0,
+        "statements metrics must be present exactly when performance_schema is on"
     );
 
     Ok(())

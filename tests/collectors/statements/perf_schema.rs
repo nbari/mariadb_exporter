@@ -18,13 +18,8 @@ async fn test_statements_collector_registers_without_error() -> Result<()> {
 async fn test_statements_collector_has_all_metrics() -> Result<()> {
     let pool = common::create_test_pool().await?;
 
-    // Check if performance_schema is available
-    let perf_schema_check = common::table_exists(
-        &pool,
-        "performance_schema",
-        "events_statements_summary_by_digest",
-    )
-    .await?;
+    // Only a server that collects digests has statement metrics to publish.
+    let perf_schema_check = common::statement_digests_collected(&pool).await?;
 
     if !perf_schema_check {
         println!(
@@ -92,13 +87,8 @@ async fn test_statements_collector_gracefully_handles_missing_performance_schema
 async fn test_statements_collector_with_realistic_workload() -> Result<()> {
     let pool = common::create_test_pool().await?;
 
-    // Check if performance_schema is available
-    let perf_schema_check = common::table_exists(
-        &pool,
-        "performance_schema",
-        "events_statements_summary_by_digest",
-    )
-    .await?;
+    // Only a server that collects digests has statement metrics to publish.
+    let perf_schema_check = common::statement_digests_collected(&pool).await?;
 
     if !perf_schema_check {
         println!("performance_schema not available, skipping test");
@@ -176,11 +166,8 @@ async fn test_statements_collector_handles_null_values() -> Result<()> {
 #[tokio::test]
 async fn test_top_digests_are_labelled_by_hash_with_text_on_an_info_metric() -> Result<()> {
     let pool = common::create_test_pool().await?;
-    let enabled: i64 = sqlx::query_scalar("SELECT @@performance_schema")
-        .fetch_one(&pool)
-        .await?;
-    if enabled == 0 {
-        println!("performance_schema is off on this server, skipping");
+    if !common::statement_digests_collected(&pool).await? {
+        println!("statement digests are not collected on this server, skipping");
         pool.close().await;
         return Ok(());
     }

@@ -155,3 +155,23 @@ pub async fn get_mariadb_version(pool: &MySqlPool) -> Result<String> {
     let row: (String,) = sqlx::query_as("SELECT VERSION()").fetch_one(pool).await?;
     Ok(row.0)
 }
+
+/// Whether the server is collecting statement digests: `performance_schema` on and its
+/// `statements_digest` consumer enabled. The statements collector skips otherwise, so its
+/// tests can only expect metrics when this holds; with `performance_schema` off (the
+/// stock image, as in CI) the tables exist but stay empty.
+#[allow(dead_code)]
+pub async fn statement_digests_collected(pool: &MySqlPool) -> Result<bool> {
+    let enabled: i64 = sqlx::query_scalar("SELECT @@performance_schema")
+        .fetch_one(pool)
+        .await?;
+    if enabled == 0 {
+        return Ok(false);
+    }
+    let consumer: Option<String> = sqlx::query_scalar(
+        "SELECT ENABLED FROM performance_schema.setup_consumers WHERE NAME = 'statements_digest'",
+    )
+    .fetch_optional(pool)
+    .await?;
+    Ok(consumer.is_none_or(|value| value.eq_ignore_ascii_case("YES")))
+}
