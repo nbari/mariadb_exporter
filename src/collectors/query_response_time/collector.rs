@@ -195,6 +195,10 @@ impl QueryResponseTimeCollector {
     /// `query_response_time_range_base = 2` a query of 0.08 s lands in the plugin's 0.125 s
     /// bucket and cannot be placed below 0.1 s, so `le="0.1"` is not published.
     ///
+    /// The plugin's buckets exclude their bound (a query of exactly 0.1 s, to the
+    /// microsecond, lands in the next one), so `le` here is strictly below the bound; the
+    /// labels stay as they are for the existing dashboards.
+    ///
     /// The last row is the overflow bucket, `TOO LONG` in both columns: its queries count
     /// toward `+Inf` and `_count`, but report no time, so `_sum` is unknown while it holds
     /// any. Any other row whose `TIME` does not parse is skipped rather than guessed at.
