@@ -113,7 +113,7 @@ Collectors are toggled with `--collector.<name>` or `--no-collector.<name>`.
 * `--collector.default` (enabled) – Core status (uptime, threads, connections, traffic), InnoDB basics, replication basics, binlog stats, config flags, version, `mariadb_up`, audit log enabled status.
 * `--collector.exporter` (enabled) – Exporter self-metrics (process, scrape, cardinality).
 * `--collector.innodb` – Advanced InnoDB metrics from `SHOW ENGINE INNODB STATUS`: LSN tracking, checkpoint age, active transactions, semaphore waits, adaptive hash index stats.
-* `--collector.tls` – TLS session + cipher info.
+* `--collector.tls` – Whether the server accepts TLS (`@@have_ssl`), plus the TLS version, cipher and certificate dates seen on the exporter's own connection.
 * `--collector.query_response_time` – Buckets from `query_response_time` plugin.
 * `--collector.statements` – Statement digest summaries/top latency from `performance_schema`.
 * `--collector.schema` – Table size/row estimates (largest 20 non-system tables).
@@ -179,7 +179,7 @@ mariadb_exporter \
 
 **Note:** Some collectors require additional privileges or database configuration:
 - `innodb` – Requires `PROCESS` privilege (included in recommended setup)
-- `tls` – Only shows data if TLS/SSL is enabled
+- `tls` – The version, cipher and certificate expiry come from the exporter's own connection, so they need a DSN that uses TLS (`ssl-mode=REQUIRED`); over a plaintext or Unix-socket DSN only `mariadb_ssl_server_configured` is published
 - `query_response_time` – Requires `query_response_time` plugin enabled
 - `statements` – Requires `performance_schema` enabled
 - `schema` – Queries `information_schema` (can be slow on large databases)

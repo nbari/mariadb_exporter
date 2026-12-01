@@ -169,7 +169,7 @@ mariadb_slave_status_sql_running	gauge	Replica SQL thread running (1/0)
 mariadb_ssl_cert_not_after_seconds	gauge	Unix timestamp of the SSL certificate's not-after (expiration) date
 mariadb_ssl_cert_not_before_seconds	gauge	Unix timestamp of the SSL certificate's not-before date
 mariadb_ssl_server_configured	gauge	Whether the MariaDB server has SSL/TLS configured (1) or not (0)
-mariadb_ssl_version_info	gauge	TLS version and cipher configured on the server
+mariadb_ssl_version_info	gauge	TLS version and cipher of the exporter's connection to the server
 mariadb_system_cpu_cores	gauge	Number of logical CPU cores on the host
 mariadb_system_cpu_cores_physical	gauge	Number of physical CPU cores on the host
 mariadb_system_cpu_seconds_total	counter	Cumulative host CPU time in seconds per logical core, by mode

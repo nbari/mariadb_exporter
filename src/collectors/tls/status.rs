@@ -7,10 +7,20 @@ use anyhow::Result;
 use futures::future::BoxFuture;
 use prometheus::{GaugeVec, IntGaugeVec, Opts, Registry};
 use sqlx::MySqlPool;
-use tracing::{debug, info_span, instrument, warn};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use tracing::{debug, info, info_span, instrument, warn};
 use tracing_futures::Instrument as _;
 
 /// Collector for SSL/TLS status metrics.
+///
+/// Whether the server has TLS is the server-wide `@@have_ssl`. The TLS version, cipher and
+/// certificate dates are `Ssl_*` status values, which `MariaDB` fills in only for a
+/// connection that itself uses TLS, so they describe the exporter's own connection: with a
+/// plaintext or Unix-socket DSN they are unknown and their series are removed, never set
+/// to `0`.
 #[derive(Clone)]
 pub struct SslStatusCollector {
     server_configured: IntGaugeVec,
@@ -18,6 +28,8 @@ pub struct SslStatusCollector {
     cert_not_before_seconds: GaugeVec,
     cert_not_after_seconds: GaugeVec,
     denied: DeniedOnce,
+    /// Ensures the "connection is not TLS" note is logged once, not on every scrape.
+    plaintext_noted: Arc<AtomicBool>,
 }
 
 impl SslStatusCollector {
@@ -43,7 +55,7 @@ impl SslStatusCollector {
         let version_info = IntGaugeVec::new(
             Opts::new(
                 "mariadb_ssl_version_info",
-                "TLS version and cipher configured on the server",
+                "TLS version and cipher of the exporter's connection to the server",
             ),
             &["version", "cipher"],
         )
@@ -73,6 +85,7 @@ impl SslStatusCollector {
             cert_not_before_seconds,
             cert_not_after_seconds,
             denied: DeniedOnce::default(),
+            plaintext_noted: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -126,68 +139,80 @@ impl SslStatusCollector {
         }
     }
 
-    /// Collect SSL status metrics from `SHOW STATUS`.
+    /// Collect SSL status metrics from `@@have_ssl` and the connection's `Ssl_*` status.
     ///
     /// # Errors
     ///
-    /// Returns an error if the status query fails for a reason other than the source being
-    /// absent or unreadable.
+    /// Returns an error if a query fails for a reason other than the source being absent
+    /// or unreadable.
     #[instrument(skip(self, pool), level = "debug", fields(sub_collector = "ssl_status"))]
     async fn collect_inner(&self, pool: &MySqlPool) -> Result<Collected> {
         let span = info_span!(
             "db.query",
             db.system = "mysql",
-            db.operation = "SHOW STATUS",
-            db.statement = "SHOW STATUS WHERE Variable_name IN (...)",
+            db.operation = "SELECT",
+            db.statement = "SELECT @@have_ssl",
             otel.kind = "client"
         );
+        // `YES` when the server accepts TLS, `DISABLED` when it was built with TLS but has
+        // it switched off, `NO` without TLS support.
+        let have_ssl = match sqlx::query_scalar::<_, String>("SELECT @@have_ssl")
+            .fetch_one(pool)
+            .instrument(span)
+            .await
+        {
+            Ok(value) => value,
+            Err(e) => return self.unreadable(&e, "@@have_ssl"),
+        };
 
-        // Query SSL status variables
-        // These are server status variables, not session variables
+        let span = info_span!(
+            "db.query",
+            db.system = "mysql",
+            db.operation = "SHOW STATUS",
+            db.statement = "SHOW SESSION STATUS WHERE Variable_name IN (...)",
+            otel.kind = "client"
+        );
+        // Session values: empty unless the connection running this query uses TLS.
         let query = "
-            SHOW STATUS WHERE Variable_name IN (
+            SHOW SESSION STATUS WHERE Variable_name IN (
                 'Ssl_version',
                 'Ssl_cipher',
                 'Ssl_server_not_before',
                 'Ssl_server_not_after'
             )
         ";
-
         let rows = match sqlx::query_as::<_, (String, String)>(query)
             .fetch_all(pool)
             .instrument(span)
             .await
         {
             Ok(rows) => rows,
-            Err(e) => match classify_query_error(&e) {
-                QueryFailure::Absent => {
-                    debug!(error = %e, "SSL status variables unavailable; skipping");
-                    return Ok(Collected::Skipped);
-                }
-                QueryFailure::Denied => {
-                    self.denied.report("SHOW STATUS (Ssl_*)", &e);
-                    return Ok(Collected::Skipped);
-                }
-                // An unreadable TLS state is not evidence that TLS is off.
-                QueryFailure::Fault => return Err(e.into()),
-            },
+            Err(e) => return self.unreadable(&e, "SHOW STATUS (Ssl_*)"),
         };
 
         let ssl_data: std::collections::HashMap<String, String> = rows.into_iter().collect();
 
-        // Reset only after the successful read, immediately before publishing.
+        // Reset only after both reads succeeded, immediately before publishing.
         self.version_info.reset();
+        self.server_configured
+            .with_label_values(&NO_LABELS)
+            .set(i64::from(have_ssl.eq_ignore_ascii_case("YES")));
 
-        // TLS genuinely off is a fresh, factual `0`; the certificate series are removed
-        // because no certificate exists to describe.
+        // A plaintext or socket connection has no TLS session to describe: the version,
+        // cipher and certificate dates are unknown, not zero, so their series go away.
         let Some(version) = ssl_data.get("Ssl_version").filter(|v| !v.is_empty()) else {
-            self.server_configured.with_label_values(&NO_LABELS).set(0);
             let _ = self.cert_not_before_seconds.remove_label_values(&NO_LABELS);
             let _ = self.cert_not_after_seconds.remove_label_values(&NO_LABELS);
+            if !self.plaintext_noted.swap(true, Ordering::Relaxed) {
+                info!(
+                    have_ssl = %have_ssl,
+                    "collector.tls: the exporter's connection does not use TLS, so the TLS \
+                     version, cipher and certificate dates are not published; use a DSN \
+                     with ssl-mode=REQUIRED to collect them"
+                );
+            }
             return Ok(Collected::Fresh);
         };
-
-        self.server_configured.with_label_values(&NO_LABELS).set(1);
 
         if let Some(cipher) = ssl_data.get("Ssl_cipher") {
             self.version_info
@@ -207,6 +232,22 @@ impl SslStatusCollector {
         );
 
         Ok(Collected::Fresh)
+    }
+
+    /// Settles a failed read: an absent or denied source skips, anything else is a fault.
+    /// An unreadable TLS state is never evidence that TLS is off.
+    fn unreadable(&self, e: &sqlx::Error, source: &'static str) -> Result<Collected> {
+        match classify_query_error(e) {
+            QueryFailure::Absent => {
+                debug!(error = %e, source, "SSL status unavailable; skipping");
+                Ok(Collected::Skipped)
+            }
+            QueryFailure::Denied => {
+                self.denied.report(source, e);
+                Ok(Collected::Skipped)
+            }
+            QueryFailure::Fault => Err(anyhow::anyhow!("{source}: {e}")),
+        }
     }
 }
 
