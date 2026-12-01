@@ -145,6 +145,9 @@ pub fn new() -> Command {
                 )
                 .default_value("mysql://root@localhost:3306/mysql")
                 .env("MARIADB_EXPORTER_DSN")
+                // Help names the variable but never prints its value: a DSN can embed a
+                // password, and help output ends up in terminals, CI logs and bug reports.
+                .hide_env_values(true)
                 .value_name("DSN"),
         )
         .arg(

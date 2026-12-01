@@ -78,3 +78,39 @@ fn cli_reads_scrape_timeout_and_process_memory_from_the_environment() {
         },
     );
 }
+
+/// Help must name `MARIADB_EXPORTER_DSN` without printing its value: a DSN can embed a
+/// password, and help output ends up in terminals, CI logs, and bug reports. Runs the
+/// binary, so the variable is set only in the child's environment.
+#[test]
+fn help_does_not_print_the_dsn_from_the_environment() -> anyhow::Result<()> {
+    const SECRET: &str = "s3cr3t-help-probe";
+    let dsn = format!("mysql://monitor:{SECRET}@db.invalid:3306/mysql");
+
+    for flag in ["--help", "-h"] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_mariadb_exporter"))
+            .arg(flag)
+            .env("MARIADB_EXPORTER_DSN", &dsn)
+            .output()?;
+
+        assert!(output.status.success(), "{flag} should exit successfully");
+        let printed = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            !printed.contains(SECRET),
+            "{flag} printed the password from MARIADB_EXPORTER_DSN"
+        );
+        assert!(
+            !printed.contains("db.invalid"),
+            "{flag} printed the DSN from MARIADB_EXPORTER_DSN"
+        );
+        assert!(
+            printed.contains("MARIADB_EXPORTER_DSN"),
+            "{flag} should still name the environment variable"
+        );
+    }
+    Ok(())
+}
