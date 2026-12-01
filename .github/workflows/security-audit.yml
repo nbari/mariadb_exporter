@@ -38,7 +38,9 @@ jobs:
     name: Security Audit
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Cache Rust toolchain
         uses: actions/cache@v6
@@ -52,7 +54,7 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-audit-
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/rust-toolchain
 
       - name: Install cargo-audit
         run: if [[ ! -e ~/.cargo/bin/cargo-audit ]]; then cargo install cargo-audit --locked; fi

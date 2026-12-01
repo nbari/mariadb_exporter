@@ -50,7 +50,7 @@ clippy:
   cargo clippy --locked --all-targets
   cargo clippy --locked --all-targets --all-features
 
-# CI runs `dtolnay/rust-toolchain@stable`, so it always uses the newest stable
+# CI installs the latest stable through rustup, so it always uses the newest stable
 # clippy. Each release adds lints, and this repo denies `clippy::pedantic`, so a
 # stale local toolchain passes `just clippy` while CI fails. The devcontainer is
 # especially prone to this: Rust comes from the base image and `.rustup` lives in a

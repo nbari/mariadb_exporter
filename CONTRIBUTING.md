@@ -32,7 +32,7 @@ just test
   `scripts/install-mariadb-client.sh` installs it on Debian/Ubuntu
 
 > **Keep Rust on the latest stable.** CI lints with
-> `dtolnay/rust-toolchain@stable`, and this repo denies `clippy::pedantic`, so a
+> the latest stable through rustup (`.github/actions/rust-toolchain`), and this repo denies `clippy::pedantic`, so a
 > Rust release that adds a lint will fail CI on code your older local clippy
 > accepted. Run `just check-toolchain` to detect the drift and `just update-rust`
 > to fix it. This bites in the devcontainer in particular, where Rust comes from

@@ -20,7 +20,9 @@ jobs:
     name: Format
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Cache Rust toolchain
         uses: actions/cache@v6
@@ -35,7 +37,7 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-fmt-
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/rust-toolchain
         with:
           components: rustfmt
 
@@ -46,7 +48,9 @@ jobs:
     name: Clippy
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Cache Rust dependencies
         uses: actions/cache@v6
@@ -61,7 +65,7 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-clippy-
             ${{ runner.os }}-cargo-
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/rust-toolchain
         with:
           components: clippy
           targets: x86_64-unknown-freebsd, x86_64-unknown-illumos
@@ -101,7 +105,9 @@ jobs:
     name: Check
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Cache Rust dependencies
         uses: actions/cache@v6
@@ -116,7 +122,7 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-check-
             ${{ runner.os }}-cargo-
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/rust-toolchain
         with:
           targets: x86_64-unknown-freebsd
 
@@ -168,7 +174,9 @@ jobs:
         ports:
           - 3306:3306
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Cache Rust dependencies
         uses: actions/cache@v6
@@ -186,7 +194,7 @@ jobs:
             ${{ runner.os }}-cargo-test-
             ${{ runner.os }}-cargo-
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/rust-toolchain
 
       - name: Install MariaDB client
         run: |
