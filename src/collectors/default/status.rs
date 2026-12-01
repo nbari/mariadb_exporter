@@ -1119,10 +1119,6 @@ impl Collector for StatusCollector {
                 .map(|(name, value)| (name.to_ascii_uppercase(), value))
                 .collect();
 
-            self.collect_global_status(&status_map);
-            self.collect_innodb(&status_map);
-            self.collect_binlog(&status_map);
-
             let vars_span = info_span!(
                 "db.query",
                 db.system = "mysql",
@@ -1142,11 +1138,15 @@ impl Collector for StatusCollector {
                 .map(|(name, value)| (name.to_ascii_lowercase(), value))
                 .collect();
 
+            // Publish only once both reads succeeded: a failed variables read must not leave
+            // the status families updated and the variables stale. Both are core server
+            // surfaces read with `?`, so a failure is an error that preserves the previous
+            // snapshot rather than a skip.
+            self.collect_global_status(&status_map);
+            self.collect_innodb(&status_map);
+            self.collect_binlog(&status_map);
             self.collect_variables(&vars_map);
 
-            // `information_schema.global_status` and `global_variables` are core server
-            // surfaces: both reads above use `?`, so a failure is an error that preserves
-            // the previous snapshot rather than a skip.
             Ok(Collected::Fresh)
         })
     }
