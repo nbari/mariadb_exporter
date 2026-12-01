@@ -44,11 +44,14 @@ jobs:
 
       - name: Wait for MariaDB
         run: |
-          timeout 120 bash -c 'until mariadb-admin ping -h 127.0.0.1 -proot --silent; do sleep 1; done'
+          # The runner's client (11.8 on Ubuntu 26.04) requires a verified TLS server by
+          # default, and a stock 10.11 server has no TLS; the exporter's own connections
+          # use SQLx's ssl-mode=PREFERRED and are unaffected.
+          timeout 120 bash -c 'until mariadb-admin ping -h 127.0.0.1 -proot --skip-ssl-verify-server-cert --silent; do sleep 1; done'
           echo "MariaDB is ready!"
 
       - name: Show MariaDB version
-        run: mysql -h 127.0.0.1 -uroot -proot -e "SELECT VERSION();"
+        run: mysql -h 127.0.0.1 -uroot -proot --skip-ssl-verify-server-cert -e "SELECT VERSION();"
 
       - name: Run tests with coverage instrumentation
         run: |
