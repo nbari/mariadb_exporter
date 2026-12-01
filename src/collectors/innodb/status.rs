@@ -93,7 +93,7 @@ impl StatusParser {
             semaphore_wait_time_ms: IntGaugeVec::new(
                 Opts::new(
                     "mariadb_innodb_semaphore_wait_time_ms_total",
-                    "Total semaphore wait time in milliseconds",
+                    "Sum of how long the threads now waiting on a semaphore have waited, in milliseconds (current waits, not cumulative)",
                 ),
                 &NO_LABELS,
             )
@@ -369,8 +369,6 @@ impl StatusParser {
                 && let Ok(waits) = num_str.parse::<i64>()
             {
                 *semaphore_waits.get_or_insert(0) += waits;
-                // A document that reports OS waits reports wait times when there are any.
-                semaphore_wait_time_ms.get_or_insert(0.0);
                 debug!(semaphore_waits = waits, "parsed semaphore waits part");
             }
         }
@@ -596,6 +594,28 @@ RW-shared spins 54321, rounds 98765, OS waits 456
                 .get(),
             12_345
         );
+    }
+
+    /// OS waits without any thread waiting right now: the waits are counted, but there is
+    /// no wait time to sum, so that series is absent rather than an invented `0`.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn test_wait_time_needs_waiting_threads() {
+        let parser = StatusParser::new();
+        let registry = Registry::new();
+        parser.register_metrics(&registry).unwrap();
+
+        parser
+            .parse("Mutex spin waits 1, rounds 2, OS waits 3\n")
+            .unwrap();
+
+        let names: Vec<String> = registry
+            .gather()
+            .iter()
+            .map(|family| family.name().to_string())
+            .collect();
+        assert!(names.contains(&"mariadb_innodb_semaphore_waits_total".to_string()));
+        assert!(!names.contains(&"mariadb_innodb_semaphore_wait_time_ms_total".to_string()));
     }
 
     /// Since `MariaDB` 10.6 the SEMAPHORES section is empty; the semaphore series must be

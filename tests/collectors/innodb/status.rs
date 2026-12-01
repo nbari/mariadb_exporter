@@ -19,7 +19,8 @@ async fn test_innodb_collector_registers_without_error() -> Result<()> {
 Log flushed up to 9
 Last checkpoint at 8
 ---TRANSACTION 1, ACTIVE 1 sec
-Mutex spin waits 1, rounds 2, OS waits 3",
+Mutex spin waits 1, rounds 2, OS waits 3
+--Thread 7 has waited at btr0cur.cc line 1 for 1.00 seconds the semaphore:",
     )?;
     collector
         .status()
