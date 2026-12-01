@@ -43,7 +43,8 @@ export MARIADB_EXPORTER_DSN="${MARIADB_EXPORTER_DSN:-mysql://exporter@localhost/
 export MARIADB_EXPORTER_PORT="${MARIADB_EXPORTER_PORT:-9306}"
 
 echo "Starting mariadb_exporter..."
-echo "  DSN: $MARIADB_EXPORTER_DSN"
+# Never print credentials: the user and password are masked.
+echo "  DSN: $(printf '%s' "$MARIADB_EXPORTER_DSN" | sed -E 's#(://)[^@/]*@#\1***@#; s#([?&]password=)[^&]*#\1***#')"
 echo "  Port: $MARIADB_EXPORTER_PORT"
 
 exec /usr/local/bin/mariadb_exporter "$@"

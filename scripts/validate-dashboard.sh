@@ -45,7 +45,8 @@ echo ""
 
 # Step 2: Start exporter with all collectors
 echo "🚀 Step 2: Starting exporter with all collectors..."
-echo "   DSN: ${DSN}"
+# Never print credentials: the user and password are masked.
+echo "   DSN: $(printf '%s' "${DSN}" | sed -E 's#(://)[^@/]*@#\1***@#; s#([?&]password=)[^&]*#\1***#')"
 echo "   Port: ${EXPORTER_PORT}"
 EXPORTER_LOG="/tmp/validate_dashboard_exporter.log"
 ./target/release/mariadb_exporter \
