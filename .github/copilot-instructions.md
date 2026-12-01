@@ -161,8 +161,9 @@ chmod +x .git/hooks/pre-commit
 
 ## Git Commit Signing
 
-The release flow creates **signed tags** (`git tag -s`). Respect the repository's and
-the user's signing configuration:
+The release flow (see `RELEASING.md`) commits the version bump as a **signed commit**,
+and the Release workflow creates the tag. Respect the repository's and the user's
+signing configuration:
 
 - Do **not** bypass signing with `git commit --no-gpg-sign`.
 - If SSH signing is configured (`gpg.format ssh`, `user.signingkey`), let Git sign

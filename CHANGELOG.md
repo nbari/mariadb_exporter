@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+**From 0.12.0 on, the notes for each version are on its
+[GitHub release](https://github.com/nbari/mariadb_exporter/releases)**: the release
+workflow writes them from the commit subjects since the previous release, so they always
+match what shipped (see [RELEASING.md](RELEASING.md)). This file keeps the history up to
+0.11.0.
+
 ## [0.11.0]
 
 ### Fixed
