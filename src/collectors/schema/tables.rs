@@ -66,7 +66,9 @@ impl TablesCollector {
             .collect::<Vec<_>>()
             .join(",");
 
-        // Limit to avoid runaway cardinality: sample up to 20 largest tables.
+        // Limit to avoid runaway cardinality: sample up to 20 largest tables. Views have no
+        // data or index length, and leaving them out spares the server opening each view
+        // definition.
         let span = info_span!(
             "db.query",
             db.system = "mysql",
@@ -90,6 +92,7 @@ impl TablesCollector {
                     CAST(COALESCE(TABLE_ROWS,0) AS UNSIGNED) as rows_est
              FROM information_schema.tables
              WHERE TABLE_SCHEMA NOT IN ({excluded}){user_excluded}
+               AND TABLE_TYPE <> 'VIEW'
              ORDER BY size_bytes DESC
              LIMIT 20"
         );
