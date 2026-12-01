@@ -117,12 +117,12 @@ impl QueryResponseTimeCollector {
             "db.query",
             db.system = "mysql",
             db.operation = "SELECT",
-            db.statement = "SELECT TIME, COUNT FROM information_schema.QUERY_RESPONSE_TIME",
+            db.statement = "SELECT TIME, COUNT, TOTAL FROM information_schema.QUERY_RESPONSE_TIME",
             otel.kind = "client"
         );
 
-        let rows = match sqlx::query_as::<_, (String, u64)>(
-            "SELECT TIME, CAST(COUNT AS UNSIGNED) FROM information_schema.QUERY_RESPONSE_TIME",
+        let rows = match sqlx::query_as::<_, (String, u64, String)>(
+            "SELECT TIME, CAST(COUNT AS UNSIGNED), TOTAL FROM information_schema.QUERY_RESPONSE_TIME",
         )
         .fetch_all(pool)
         .instrument(span)
@@ -156,12 +156,15 @@ impl QueryResponseTimeCollector {
         Ok(Collected::Fresh)
     }
 
-    /// Fold the plugin's raw `(TIME, COUNT)` rows into the exported cumulative histogram.
+    /// Fold the plugin's raw `(TIME, COUNT, TOTAL)` rows into the exported cumulative
+    /// histogram.
     ///
-    /// Rows whose `TIME` cannot be parsed (the plugin emits `TOO LONG` for its overflow
-    /// row) are skipped individually: they are a documented artefact of an otherwise
-    /// healthy source, not evidence that the source is unreadable.
-    fn aggregate(rows: &[(String, u64)]) -> Histogram {
+    /// `TIME` is each bucket's upper bound in seconds and `TOTAL` the summed execution time
+    /// of its queries. The last row is the overflow bucket, `TOO LONG` in both columns: its
+    /// queries are slower than every bound, so they count toward `+Inf` and `_count`, but
+    /// their time is not reported and adds nothing to `_sum`. Any other row whose `TIME`
+    /// does not parse is skipped rather than guessed at.
+    fn aggregate(rows: &[(String, u64, String)]) -> Histogram {
         let mut under_hundred_millis: u64 = 0;
         let mut under_one_second: u64 = 0;
         let mut under_ten_seconds: u64 = 0;
@@ -169,19 +172,26 @@ impl QueryResponseTimeCollector {
         let mut count: u64 = 0;
         let mut sum: f64 = 0.0;
 
-        for (time_str, row_count) in rows {
-            let Ok(time_secs) = time_str.trim().parse::<f64>() else {
-                continue;
-            };
-
+        for (time_str, row_count, total_str) in rows {
             if *row_count == 0 {
                 continue;
             }
 
+            let time = time_str.trim();
+            let Ok(time_secs) = time.parse::<f64>() else {
+                if time.eq_ignore_ascii_case("TOO LONG") {
+                    count += row_count;
+                    slower_than_10s += row_count;
+                }
+                continue;
+            };
+
             count += row_count;
-            #[allow(clippy::cast_precision_loss)]
-            let row_count_f64 = *row_count as f64;
-            sum += time_secs * row_count_f64;
+            // The real time spent, not the bucket bound times the count, which overstates
+            // it by up to the bucket's width (10x with the default base).
+            if let Ok(total_secs) = total_str.trim().parse::<f64>() {
+                sum += total_secs;
+            }
 
             // Place into non-overlapping ranges first.
             if time_secs <= 0.1 {
@@ -283,3 +293,49 @@ impl Collector for QueryResponseTimeCollector {
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(time: &str, count: u64, total: &str) -> (String, u64, String) {
+        (time.to_string(), count, total.to_string())
+    }
+
+    #[test]
+    fn overflow_row_counts_toward_inf_and_count() {
+        let histogram = QueryResponseTimeCollector::aggregate(&[
+            row("  0.000100", 5, "  0.000300"),
+            row("100.000000", 1, " 42.000000"),
+            row("TOO LONG", 2, "TOO LONG"),
+        ]);
+
+        assert_eq!(histogram.under_hundred_millis, 5);
+        assert_eq!(histogram.under_ten_seconds, 5);
+        assert_eq!(histogram.total, 8);
+        assert_eq!(histogram.count, 8);
+    }
+
+    #[test]
+    fn sum_is_the_reported_total_not_the_bucket_bound() {
+        let histogram = QueryResponseTimeCollector::aggregate(&[
+            row("  1.000000", 10, "  1.500000"),
+            row("TOO LONG", 1, "TOO LONG"),
+        ]);
+
+        assert!((histogram.sum - 1.5).abs() < 1e-9, "sum = {}", histogram.sum);
+    }
+
+    #[test]
+    fn empty_buckets_and_unparsable_rows_are_ignored() {
+        let histogram = QueryResponseTimeCollector::aggregate(&[
+            row("  0.000001", 0, "  0.000000"),
+            row("garbage", 3, "1.0"),
+            row("TOO LONG", 0, "TOO LONG"),
+        ]);
+
+        assert_eq!(histogram.count, 0);
+        assert_eq!(histogram.total, 0);
+        assert!(histogram.sum.abs() < f64::EPSILON);
+    }
+}
