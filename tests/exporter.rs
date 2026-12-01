@@ -654,3 +654,48 @@ async fn pooled_connections_bound_statements_to_the_scrape_timeout() -> Result<(
     pool.close().await;
     Ok(())
 }
+
+/// The bounds only ever tighten: an account whose own `MAX_STATEMENT_TIME` is stricter
+/// than the scrape budget keeps it.
+#[tokio::test]
+async fn pooled_connections_keep_a_stricter_inherited_statement_limit() -> Result<()> {
+    const USER: &str = "mdbexp_strict_limit";
+    let admin = common::create_test_pool().await?;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "DROP USER IF EXISTS '{USER}'@'%';
+         CREATE USER '{USER}'@'%' IDENTIFIED BY 'strict' WITH MAX_STATEMENT_TIME 0.05;"
+    )))
+    .execute(&admin)
+    .await?;
+
+    let mut url = url::Url::parse(&common::get_test_dsn())?;
+    url.set_username(USER)
+        .map_err(|()| anyhow::anyhow!("cannot set user"))?;
+    url.set_password(Some("strict"))
+        .map_err(|()| anyhow::anyhow!("cannot set password"))?;
+    // The account has no privileges, so it connects without a default database.
+    url.set_path("");
+    let dsn = SecretString::from(url.to_string());
+    let pool = mariadb_exporter::exporter::connect_pool(&dsn, std::time::Duration::from_secs(15))?;
+
+    let read: Result<(f64, u64), sqlx::Error> = sqlx::query_as(
+        "SELECT @@session.max_statement_time, CAST(@@session.lock_wait_timeout AS UNSIGNED)",
+    )
+    .fetch_one(&pool)
+    .await;
+    pool.close().await;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "DROP USER IF EXISTS '{USER}'@'%'"
+    )))
+    .execute(&admin)
+    .await?;
+    admin.close().await;
+
+    let (statement_seconds, lock_seconds) = read?;
+    assert!(
+        (statement_seconds - 0.05).abs() < 1e-6,
+        "the account's stricter limit was loosened to {statement_seconds}"
+    );
+    assert!(lock_seconds <= 15, "lock_wait_timeout = {lock_seconds}");
+    Ok(())
+}

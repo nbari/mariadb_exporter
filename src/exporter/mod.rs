@@ -130,6 +130,10 @@ pub fn connect_pool(dsn: &SecretString, scrape_timeout: Duration) -> Result<sqlx
 /// and repeated scrapes would pile such threads up towards `max_connections`. So
 /// `max_statement_time` (`MariaDB`) and `lock_wait_timeout` are capped at the scrape budget.
 ///
+/// The bound is per statement: a scrape runs several, so it limits how long any one of them
+/// can hold a server thread, not the scrape as a whole. The server checks it at execution
+/// checkpoints, so it is a best-effort limit.
+///
 /// Never fails the connection: a server that lacks one of the variables (`MySQL` has no
 /// `max_statement_time`) or refuses it still serves metrics, just without that bound.
 async fn apply_session_bounds(conn: &mut sqlx::MySqlConnection, scrape_timeout: Duration) {
@@ -137,9 +141,20 @@ async fn apply_session_bounds(conn: &mut sqlx::MySqlConnection, scrape_timeout: 
     // `lock_wait_timeout` takes whole seconds, at least one.
     let lock_seconds = scrape_timeout.as_millis().div_ceil(1000).max(1);
 
+    // Only ever tighten: a stricter limit the session inherited (from the global setting or
+    // the account's `MAX_STATEMENT_TIME`) stays. `max_statement_time = 0` means unlimited.
     for (variable, value) in [
-        ("max_statement_time", format!("{statement_seconds:.3}")),
-        ("lock_wait_timeout", lock_seconds.to_string()),
+        (
+            "max_statement_time",
+            format!(
+                "IF(@@session.max_statement_time > 0 AND @@session.max_statement_time < \
+                 {statement_seconds:.3}, @@session.max_statement_time, {statement_seconds:.3})"
+            ),
+        ),
+        (
+            "lock_wait_timeout",
+            format!("LEAST(@@session.lock_wait_timeout, {lock_seconds})"),
+        ),
     ] {
         // The values are formatted numbers, never user text.
         let statement = format!("SET SESSION {variable} = {value}");

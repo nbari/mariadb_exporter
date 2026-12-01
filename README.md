@@ -263,11 +263,13 @@ running cannot be cancelled, and the server may still be finishing a statement i
 stop. The gate bounds *exporter* concurrency, not server-side work; a role-level connection
 limit is the hard backstop there.
 
-Server-side work is bounded too: every pooled connection sets `max_statement_time`
-(`MariaDB`) and `lock_wait_timeout` to the scrape budget, rounded up to whole seconds for
-the lock wait. A statement still running or waiting on a lock when the budget is spent is
-stopped by the server, instead of holding a thread for `lock_wait_timeout`'s default of a
-day after the exporter has given up on it.
+Server-side work is bounded too, on a best-effort basis: every pooled connection caps
+`max_statement_time` (`MariaDB`) and `lock_wait_timeout` at the scrape budget, rounded up
+to whole seconds for the lock wait, and keeps any stricter limit it inherited from the
+server or the account. The cap applies to each statement, not to the scrape as a whole,
+and the server enforces it at execution checkpoints. A statement still running or waiting
+on a lock past it is stopped by the server, instead of holding a thread for
+`lock_wait_timeout`'s default of a day after the exporter has given up on it.
 
 An aborted scrape is recorded as an abort, never as a success: every collector still in
 flight increments
