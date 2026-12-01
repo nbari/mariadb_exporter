@@ -53,7 +53,8 @@ struct ReplicaChannelStatus {
     channel_name: String,
     connection_name: String,
     relay_log_space: i64,
-    relay_log_pos: i64,
+    /// `None` when the column is missing or does not decode.
+    relay_log_pos: Option<i64>,
     seconds_behind_master: Option<i64>,
     io_running: i64,
     sql_running: i64,
@@ -265,7 +266,8 @@ impl ReplicaStatusCollector {
     /// never published for a source the exporter could not read.
     fn set_no_replica_sentinels(&self) {
         self.relay_log_space.with_label_values(&NO_LABELS).set(0);
-        self.relay_log_pos.with_label_values(&NO_LABELS).set(0);
+        // No relay log, so no position: absent, not 0.
+        let _ = self.relay_log_pos.remove_label_values(&NO_LABELS);
         self.seconds_behind_master
             .with_label_values(&NO_LABELS)
             .set(-1);
@@ -380,9 +382,11 @@ impl ReplicaStatusCollector {
             self.relay_log_space_by_channel
                 .with_label_values(&labels)
                 .set(channel.relay_log_space);
-            self.relay_log_pos_by_channel
-                .with_label_values(&labels)
-                .set(channel.relay_log_pos);
+            if let Some(position) = channel.relay_log_pos {
+                self.relay_log_pos_by_channel
+                    .with_label_values(&labels)
+                    .set(position);
+            }
             self.seconds_behind_master_by_channel
                 .with_label_values(&labels)
                 .set(channel.seconds_behind_master.unwrap_or(-1));
@@ -562,8 +566,7 @@ fn parse_channel_status(row: &MySqlRow) -> ReplicaChannelStatus {
         channel_name,
         connection_name,
         relay_log_space: parse_i64_from_columns(row, &["Relay_Log_Space"]).unwrap_or_default(),
-        relay_log_pos: parse_i64_from_columns(row, &["Relay_Log_Pos"])
-            .unwrap_or_default(),
+        relay_log_pos: parse_i64_from_columns(row, &["Relay_Log_Pos"]),
         seconds_behind_master: parse_i64_from_columns(
             row,
             &["Seconds_Behind_Master", "Seconds_Behind_Source"],
@@ -635,7 +638,7 @@ fn aggregate_channel_statuses(channels: &[ReplicaChannelStatus]) -> AggregatedRe
     AggregatedReplicaStatus {
         relay_log_space,
         relay_log_pos: match channels {
-            [only] => Some(only.relay_log_pos),
+            [only] => only.relay_log_pos,
             _ => None,
         },
         seconds_behind_master: seconds_behind_master.unwrap_or(-1),
@@ -760,7 +763,7 @@ mod tests {
                 channel_name: "a".to_string(),
                 connection_name: "a".to_string(),
                 relay_log_space: 20,
-                relay_log_pos: 50,
+                relay_log_pos: Some(50),
                 seconds_behind_master: Some(3),
                 io_running: 1,
                 sql_running: 1,
@@ -772,7 +775,7 @@ mod tests {
                 channel_name: "b".to_string(),
                 connection_name: "b".to_string(),
                 relay_log_space: 30,
-                relay_log_pos: 100,
+                relay_log_pos: Some(100),
                 seconds_behind_master: Some(8),
                 io_running: 1,
                 sql_running: 0,
@@ -784,7 +787,7 @@ mod tests {
                 channel_name: "c".to_string(),
                 connection_name: "c".to_string(),
                 relay_log_space: 5,
-                relay_log_pos: 90,
+                relay_log_pos: Some(90),
                 seconds_behind_master: None,
                 io_running: 0,
                 sql_running: 0,
@@ -797,7 +800,7 @@ mod tests {
         let aggregate = aggregate_channel_statuses(&channels);
         assert_eq!(aggregate.relay_log_space, 55);
         assert_eq!(aggregate.relay_log_pos, None, "positions of different relay logs");
-        let first = channels.first().map(|channel| channel.relay_log_pos);
+        let first = channels.first().and_then(|channel| channel.relay_log_pos);
         assert_eq!(
             aggregate_channel_statuses(channels.get(..1).unwrap_or_default()).relay_log_pos,
             first,
@@ -818,7 +821,7 @@ mod tests {
                 channel_name: "a".to_string(),
                 connection_name: "a".to_string(),
                 relay_log_space: 1,
-                relay_log_pos: 1,
+                relay_log_pos: Some(1),
                 seconds_behind_master: Some(0),
                 io_running: 1,
                 sql_running: 1,
@@ -830,7 +833,7 @@ mod tests {
                 channel_name: "b".to_string(),
                 connection_name: "b".to_string(),
                 relay_log_space: 1,
-                relay_log_pos: 1,
+                relay_log_pos: Some(1),
                 seconds_behind_master: Some(0),
                 io_running: 1,
                 sql_running: 1,

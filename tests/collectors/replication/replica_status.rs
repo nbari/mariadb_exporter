@@ -62,6 +62,14 @@ async fn test_replication_collector_handles_no_replication() -> Result<()> {
         "non-replica should report lag as -1, got {lag_value}"
     );
 
+    // No relay log, so no relay log position: absent rather than 0.
+    assert!(
+        metric_families
+            .iter()
+            .all(|m| m.name() != "mariadb_replica_relay_log_pos"),
+        "a non-replica has no relay log position"
+    );
+
     pool.close().await;
     Ok(())
 }
