@@ -97,8 +97,8 @@ mariadb_info_schema_userstats_rows_read_total	gauge	Rows read per user
 mariadb_info_schema_userstats_rows_sent_total	gauge	Rows sent per user
 mariadb_info_schema_userstats_rows_updated_total	gauge	Rows updated per user
 mariadb_innodb_active_transactions	gauge	Number of active InnoDB transactions
-mariadb_innodb_adaptive_hash_searches_btree_total	gauge	Adaptive hash index searches requiring B-tree lookup
-mariadb_innodb_adaptive_hash_searches_total	gauge	Adaptive hash index searches
+mariadb_innodb_adaptive_hash_searches_btree_total	gauge	Searches that missed the adaptive hash index and used the B-tree (Innodb_adaptive_hash_non_hash_searches)
+mariadb_innodb_adaptive_hash_searches_total	gauge	Searches served by the adaptive hash index (Innodb_adaptive_hash_hash_searches)
 mariadb_innodb_buffer_pool_bytes_dirty	gauge	Bytes of dirty data in InnoDB buffer pool
 mariadb_innodb_buffer_pool_pages_data	gauge	InnoDB buffer pool pages containing data
 mariadb_innodb_buffer_pool_pages_dirty	gauge	InnoDB buffer pool pages currently dirty

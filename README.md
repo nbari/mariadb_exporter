@@ -112,7 +112,7 @@ Collectors are toggled with `--collector.<name>` or `--no-collector.<name>`.
 
 * `--collector.default` (enabled) – Core status (uptime, threads, connections, traffic), InnoDB basics, replication basics, binlog stats, config flags, version, `mariadb_up`, audit log enabled status.
 * `--collector.exporter` (enabled) – Exporter self-metrics (process, scrape, cardinality).
-* `--collector.innodb` – Advanced InnoDB metrics from `SHOW ENGINE INNODB STATUS`: LSN tracking, checkpoint age, active transactions, semaphore waits, adaptive hash index stats.
+* `--collector.innodb` – Advanced InnoDB metrics from `SHOW ENGINE INNODB STATUS`: LSN tracking, checkpoint age, active transactions, and semaphore waits where the server still reports them (before 10.6); adaptive hash index search counters from the global status.
 * `--collector.tls` – Whether the server accepts TLS (`@@have_ssl`), plus the TLS version, cipher and certificate dates seen on the exporter's own connection.
 * `--collector.query_response_time` – Buckets from `query_response_time` plugin.
 * `--collector.statements` – Statement digest summaries/top latency from `performance_schema`.

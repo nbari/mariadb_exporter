@@ -101,7 +101,7 @@ impl StatusParser {
             adaptive_hash_searches: IntGaugeVec::new(
                 Opts::new(
                     "mariadb_innodb_adaptive_hash_searches_total",
-                    "Adaptive hash index searches",
+                    "Searches served by the adaptive hash index (Innodb_adaptive_hash_hash_searches)",
                 ),
                 &NO_LABELS,
             )
@@ -109,7 +109,7 @@ impl StatusParser {
             adaptive_hash_searches_btree: IntGaugeVec::new(
                 Opts::new(
                     "mariadb_innodb_adaptive_hash_searches_btree_total",
-                    "Adaptive hash index searches requiring B-tree lookup",
+                    "Searches that missed the adaptive hash index and used the B-tree (Innodb_adaptive_hash_non_hash_searches)",
                 ),
                 &NO_LABELS,
             )
@@ -219,10 +219,64 @@ impl StatusParser {
             .or_else(|_| row.try_get(2))
             .context("failed to get Status column from SHOW ENGINE INNODB STATUS")?;
 
-        // A malformed status document is a fault, not an absent source.
+        let adaptive_hash = self.read_adaptive_hash_counters(pool).await?;
+
+        // Publish only after every read succeeded. A malformed status document is a fault,
+        // not an absent source.
         self.parse(&status_text)?;
+        self.publish_adaptive_hash(adaptive_hash.0, adaptive_hash.1);
 
         Ok(Collected::Fresh)
+    }
+
+    /// Reads the cumulative adaptive hash index counters from the global status.
+    ///
+    /// The status document only prints per-second rates (`"0.00 hash searches/s"`), which
+    /// neither match the `_total` metrics nor parse as integers. `(None, None)` when the
+    /// counters are absent or unreadable, so their series are removed.
+    async fn read_adaptive_hash_counters(
+        &self,
+        pool: &MySqlPool,
+    ) -> Result<(Option<i64>, Option<i64>)> {
+        let rows = match sqlx::query_as::<_, (String, String)>(
+            "SHOW GLOBAL STATUS WHERE Variable_name IN \
+             ('Innodb_adaptive_hash_hash_searches', 'Innodb_adaptive_hash_non_hash_searches')",
+        )
+        .fetch_all(pool)
+        .await
+        {
+            Ok(rows) => rows,
+            Err(e) => match classify_query_error(&e) {
+                QueryFailure::Absent => {
+                    debug!(error = %e, "adaptive hash index counters unavailable");
+                    return Ok((None, None));
+                }
+                QueryFailure::Denied => {
+                    self.denied.report("SHOW GLOBAL STATUS (Innodb_adaptive_hash_*)", &e);
+                    return Ok((None, None));
+                }
+                QueryFailure::Fault => {
+                    return Err(anyhow::Error::new(e)
+                        .context("failed to read the adaptive hash index counters"));
+                }
+            },
+        };
+        let value = |name: &str| {
+            rows.iter()
+                .find(|(variable, _)| variable.eq_ignore_ascii_case(name))
+                .and_then(|(_, value)| value.trim().parse::<u64>().ok())
+                .map(|v| i64::try_from(v).unwrap_or(i64::MAX))
+        };
+        Ok((
+            value("Innodb_adaptive_hash_hash_searches"),
+            value("Innodb_adaptive_hash_non_hash_searches"),
+        ))
+    }
+
+    /// Publishes the adaptive hash index counters; `None` removes a series.
+    pub fn publish_adaptive_hash(&self, hash_searches: Option<i64>, non_hash_searches: Option<i64>) {
+        Self::publish_optional(&self.adaptive_hash_searches, hash_searches);
+        Self::publish_optional(&self.adaptive_hash_searches_btree, non_hash_searches);
     }
 
     /// Publish an optional value, removing the series when the source document did not
@@ -257,11 +311,11 @@ impl StatusParser {
         let mut lsn_current: Option<i64> = None;
         let mut lsn_flushed: Option<i64> = None;
         let mut lsn_checkpoint: Option<i64> = None;
-        let mut adaptive_hash_searches: Option<i64> = None;
-        let mut adaptive_hash_searches_btree: Option<i64> = None;
         let mut active_trx = 0;
-        let mut semaphore_waits = 0;
-        let mut semaphore_wait_time_ms = 0.0;
+        // `None` until a semaphore line is seen: since MariaDB 10.6 the SEMAPHORES section
+        // is empty, and a `0` there would be invented.
+        let mut semaphore_waits: Option<i64> = None;
+        let mut semaphore_wait_time_ms: Option<f64> = None;
 
         for line in status.lines() {
             let line = line.trim();
@@ -303,7 +357,7 @@ impl StatusParser {
                     && let Some(seconds_str) = wait_part.split_whitespace().next()
                     && let Ok(seconds) = seconds_str.parse::<f64>()
                 {
-                    semaphore_wait_time_ms += seconds * 1000.0;
+                    *semaphore_wait_time_ms.get_or_insert(0.0) += seconds * 1000.0;
                     debug!(wait_seconds = seconds, "parsed individual semaphore wait time");
                 }
             }
@@ -314,33 +368,10 @@ impl StatusParser {
                 && let Some(num_str) = waits_str.split_whitespace().next()
                 && let Ok(waits) = num_str.parse::<i64>()
             {
-                semaphore_waits += waits;
+                *semaphore_waits.get_or_insert(0) += waits;
+                // A document that reports OS waits reports wait times when there are any.
+                semaphore_wait_time_ms.get_or_insert(0.0);
                 debug!(semaphore_waits = waits, "parsed semaphore waits part");
-            }
-            // Parse adaptive hash index
-            // Example: "123456 hash searches/s, 12345 non-hash searches/s"
-            else if line.contains("hash searches/s") {
-                let parts: Vec<&str> = line.split(',').collect();
-                if let Some(hash_part) = parts.first()
-                    && let Some(value) = hash_part.split_whitespace().next()
-                    && let Ok(searches) = value.parse::<i64>()
-                {
-                    adaptive_hash_searches = Some(searches);
-                    debug!(
-                        adaptive_hash_searches = searches,
-                        "parsed adaptive hash searches"
-                    );
-                }
-                if let Some(btree_part) = parts.get(1)
-                    && let Some(value) = btree_part.split_whitespace().next()
-                    && let Ok(searches) = value.parse::<i64>()
-                {
-                    adaptive_hash_searches_btree = Some(searches);
-                    debug!(
-                        adaptive_hash_searches_btree = searches,
-                        "parsed adaptive hash B-tree searches"
-                    );
-                }
             }
         }
 
@@ -348,8 +379,6 @@ impl StatusParser {
             lsn_current,
             lsn_flushed,
             lsn_checkpoint,
-            adaptive_hash_searches,
-            adaptive_hash_searches_btree,
             active_trx,
             semaphore_waits,
             semaphore_wait_time_ms,
@@ -362,8 +391,6 @@ impl StatusParser {
             lsn_current,
             lsn_flushed,
             lsn_checkpoint,
-            adaptive_hash_searches,
-            adaptive_hash_searches_btree,
             active_trx,
             semaphore_waits,
             semaphore_wait_time_ms,
@@ -379,11 +406,6 @@ impl StatusParser {
             &self.checkpoint_age,
             lsn_current.zip(lsn_checkpoint).map(|(c, p)| c - p),
         );
-        Self::publish_optional(&self.adaptive_hash_searches, adaptive_hash_searches);
-        Self::publish_optional(
-            &self.adaptive_hash_searches_btree,
-            adaptive_hash_searches_btree,
-        );
 
         // Always-derivable counts: a document with no matching lines genuinely means zero.
         self.trx_active_transactions
@@ -394,16 +416,15 @@ impl StatusParser {
             "counted active transactions"
         );
 
-        self.semaphore_waits
-            .with_label_values(&NO_LABELS)
-            .set(semaphore_waits);
+        Self::publish_optional(&self.semaphore_waits, semaphore_waits);
         #[allow(clippy::cast_possible_truncation)]
-        self.semaphore_wait_time_ms
-            .with_label_values(&NO_LABELS)
-            .set(semaphore_wait_time_ms as i64);
+        Self::publish_optional(
+            &self.semaphore_wait_time_ms,
+            semaphore_wait_time_ms.map(|ms| ms as i64),
+        );
         debug!(
-            semaphore_waits_total = semaphore_waits,
-            semaphore_wait_time_total_ms = semaphore_wait_time_ms,
+            semaphore_waits_total = ?semaphore_waits,
+            semaphore_wait_time_total_ms = ?semaphore_wait_time_ms,
             "summed semaphore metrics"
         );
     }
@@ -416,11 +437,9 @@ struct ParsedStatus {
     lsn_current: Option<i64>,
     lsn_flushed: Option<i64>,
     lsn_checkpoint: Option<i64>,
-    adaptive_hash_searches: Option<i64>,
-    adaptive_hash_searches_btree: Option<i64>,
     active_trx: i64,
-    semaphore_waits: i64,
-    semaphore_wait_time_ms: f64,
+    semaphore_waits: Option<i64>,
+    semaphore_wait_time_ms: Option<f64>,
 }
 
 impl Collector for StatusParser {
@@ -545,14 +564,24 @@ RW-shared spins 54321, rounds 98765, OS waits 456
 
     #[test]
     #[allow(clippy::unwrap_used)]
-    fn test_parse_adaptive_hash() {
+    fn test_adaptive_hash_rates_are_not_read_as_totals() {
         let parser = StatusParser::new();
-        let status = "
-123456 hash searches/s, 12345 non-hash searches/s
-        ";
+        let registry = Registry::new();
+        parser.register_metrics(&registry).unwrap();
 
-        parser.parse(status).unwrap();
+        // The document's per-second rates are not the `_total` counters.
+        parser
+            .parse("0.00 hash searches/s, 12.50 non-hash searches/s")
+            .unwrap();
+        assert!(
+            registry
+                .gather()
+                .iter()
+                .all(|family| !family.name().starts_with("mariadb_innodb_adaptive_hash")),
+            "a rate line must not publish the adaptive hash totals"
+        );
 
+        parser.publish_adaptive_hash(Some(123_456), Some(12_345));
         assert_eq!(
             parser
                 .adaptive_hash_searches
@@ -567,6 +596,28 @@ RW-shared spins 54321, rounds 98765, OS waits 456
                 .get(),
             12_345
         );
+    }
+
+    /// Since `MariaDB` 10.6 the SEMAPHORES section is empty; the semaphore series must be
+    /// absent then, not an invented `0`.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn test_empty_semaphores_section_publishes_no_semaphore_series() {
+        let parser = StatusParser::new();
+        let registry = Registry::new();
+        parser.register_metrics(&registry).unwrap();
+
+        parser
+            .parse("----------\nSEMAPHORES\n----------\nLog sequence number 10\n")
+            .unwrap();
+
+        let names: Vec<String> = registry
+            .gather()
+            .iter()
+            .map(|family| family.name().to_string())
+            .collect();
+        assert!(names.contains(&"mariadb_innodb_lsn_current".to_string()));
+        assert!(!names.iter().any(|name| name.starts_with("mariadb_innodb_semaphore")));
     }
 
     #[test]

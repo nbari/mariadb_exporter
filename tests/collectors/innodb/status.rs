@@ -19,9 +19,11 @@ async fn test_innodb_collector_registers_without_error() -> Result<()> {
 Log flushed up to 9
 Last checkpoint at 8
 ---TRANSACTION 1, ACTIVE 1 sec
-Mutex spin waits 1, rounds 2, OS waits 3
-100 hash searches/s, 10 non-hash searches/s",
+Mutex spin waits 1, rounds 2, OS waits 3",
     )?;
+    collector
+        .status()
+        .publish_adaptive_hash(Some(100), Some(10));
 
     let metric_families = registry.gather();
 
