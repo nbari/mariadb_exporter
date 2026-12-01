@@ -126,6 +126,12 @@ cargo test --test collectors_tests default
 cargo test -- --nocapture
 ```
 
+The tests create and drop users, schemas and tables, so they refuse a DSN that would
+connect to another machine: only a Unix socket, `localhost` or a loopback address is
+accepted (`tests/support/test_dsn.rs`). The devcontainer sets
+`MARIADB_EXPORTER_TEST_ALLOW_NONLOCAL=1`, which also admits its compose service host
+`mariadb` and nothing else.
+
 ### Using justfile
 
 ```bash

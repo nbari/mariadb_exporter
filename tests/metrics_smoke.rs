@@ -7,6 +7,9 @@ use mariadb_exporter::collectors::{
     COLLECTOR_NAMES, config::CollectorConfig, registry::CollectorRegistry,
 };
 use secrecy::SecretString;
+
+#[path = "support/test_dsn.rs"]
+mod test_dsn;
 use sqlx::mysql::MySqlPoolOptions;
 use std::collections::HashSet;
 use std::env;
@@ -20,7 +23,8 @@ use testcontainers_modules::testcontainers::{
 #[tokio::test]
 async fn metrics_smoke_includes_optional_collectors() -> anyhow::Result<()> {
     // If CI provides a DSN (service container), use it; otherwise spin up a testcontainer.
-    if let Ok(dsn) = env::var("MARIADB_EXPORTER_DSN") {
+    if env::var_os("MARIADB_EXPORTER_DSN").is_some() {
+        let dsn = test_dsn::test_dsn();
         let pool = connect_with_candidates_from_dsn(&dsn).await?;
         set_base_connect_options_from_dsn(&SecretString::from(dsn))?;
         return run_assertions(pool, &[]).await;

@@ -170,9 +170,7 @@ mod tests {
         use sqlx::mysql::MySqlPoolOptions;
 
         // This test requires a database connection
-        let dsn = std::env::var("MARIADB_EXPORTER_DSN").unwrap_or_else(|_| {
-            "mysql://root:root@localhost:3306/mysql".to_string()
-        });
+        let dsn = crate::test_dsn::test_dsn();
 
         let Ok(pool) = MySqlPoolOptions::new()
             .min_connections(1)

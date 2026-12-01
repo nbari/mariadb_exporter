@@ -1,6 +1,9 @@
 #![allow(clippy::unwrap_used)]
 #![allow(clippy::expect_used)]
 use anyhow::Result;
+
+#[path = "support/test_dsn.rs"]
+mod test_dsn;
 use mariadb_exporter::collectors::innodb::status::StatusParser as InnodbStatusParser;
 use mariadb_exporter::collectors::{Collector, NO_LABELS};
 
@@ -37,8 +40,7 @@ async fn regression_statements_type_safety() -> Result<()> {
     use mariadb_exporter::collectors::statements::StatementsCollector;
     use prometheus::Registry;
 
-    let dsn = std::env::var("MARIADB_EXPORTER_DSN")
-        .unwrap_or_else(|_| "mysql://root:root@127.0.0.1:3306/mysql".to_string());
+    let dsn = test_dsn::test_dsn();
 
     let Ok(pool) = sqlx::mysql::MySqlPoolOptions::new()
         .max_connections(1)

@@ -2,16 +2,20 @@ pub mod containers;
 
 use anyhow::Result;
 use sqlx::mysql::{MySqlPool, MySqlPoolOptions};
-use std::env;
 use std::net::TcpListener;
 use std::time::Duration;
 use tokio::time::sleep;
 
-/// Get DSN from environment or use default
+#[path = "../support/test_dsn.rs"]
+pub mod test_dsn;
+
+/// The test database DSN from the environment, or the local default.
+///
+/// Refuses, by panicking, a DSN that would connect to another machine; see
+/// [`test_dsn::test_dsn`] for what counts and how a devcontainer opts out.
 #[allow(dead_code)]
 pub fn get_test_dsn() -> String {
-    env::var("MARIADB_EXPORTER_DSN")
-        .unwrap_or_else(|_| "mysql://root:root@127.0.0.1:3306/mysql".to_string())
+    test_dsn::test_dsn()
 }
 
 /// Create a test database pool

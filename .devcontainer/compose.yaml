@@ -71,6 +71,9 @@ services:
       # Root over TCP requires the password (root@'%'); a passwordless DSN is
       # rejected, so the DSN embeds it here.
       MARIADB_EXPORTER_DSN: mysql://root:root@mariadb:3306/mysql
+      # The tests refuse a non-local DSN; this admits the compose service host `mariadb`
+      # and nothing else (tests/support/test_dsn.rs).
+      MARIADB_EXPORTER_TEST_ALLOW_NONLOCAL: "1"
     volumes:
       - ..:/workspaces/mariadb_exporter
       - cargo-registry:/home/vscode/.cargo/registry
