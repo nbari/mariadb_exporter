@@ -169,3 +169,66 @@ async fn test_statements_collector_handles_null_values() -> Result<()> {
     pool.close().await;
     Ok(())
 }
+
+/// Top digests are labelled by the digest hash, and the statement text, truncated, sits on
+/// a separate info metric with the same `digest` and `schema`. The text used to be the
+/// label itself: up to a kilobyte, and a new series for every statement entering the top 5.
+#[tokio::test]
+async fn test_top_digests_are_labelled_by_hash_with_text_on_an_info_metric() -> Result<()> {
+    let pool = common::create_test_pool().await?;
+    let enabled: i64 = sqlx::query_scalar("SELECT @@performance_schema")
+        .fetch_one(&pool)
+        .await?;
+    if enabled == 0 {
+        println!("performance_schema is off on this server, skipping");
+        pool.close().await;
+        return Ok(());
+    }
+    // Make sure there is at least one digest to report.
+    sqlx::query("SELECT 1").execute(&pool).await?;
+
+    let collector = StatementsCollector::new();
+    let registry = Registry::new();
+    collector.register_metrics(&registry)?;
+    let collected = collector.collect(&pool).await;
+    pool.close().await;
+    collected?;
+
+    let families = registry.gather();
+    let labels = |name: &str, label: &str| -> Vec<String> {
+        families
+            .iter()
+            .filter(|family| family.name() == name)
+            .flat_map(|family| family.get_metric().iter())
+            .flat_map(|metric| metric.get_label().iter())
+            .filter(|l| l.name() == label)
+            .map(|l| l.value().to_string())
+            .collect()
+    };
+
+    let digests = labels("mariadb_perf_schema_digest_latency_seconds", "digest");
+    assert!(!digests.is_empty(), "no top digest was published");
+    for digest in &digests {
+        assert!(
+            digest == "unknown"
+                || (digest.len() == 32 && digest.bytes().all(|b| b.is_ascii_hexdigit())),
+            "digest label is not a hash: {digest:?}"
+        );
+    }
+
+    let mut info_digests = labels("mariadb_perf_schema_digest_info", "digest");
+    let mut latency_digests = digests.clone();
+    info_digests.sort();
+    latency_digests.sort();
+    assert_eq!(
+        info_digests, latency_digests,
+        "every top digest has its text"
+    );
+    for text in labels("mariadb_perf_schema_digest_info", "digest_text") {
+        assert!(
+            text.chars().count() <= 120,
+            "digest_text not truncated: {text:?}"
+        );
+    }
+    Ok(())
+}

@@ -6809,8 +6809,8 @@
                 "type": "prometheus",
                 "uid": "${DS_PROMETHEUS}"
               },
-              "expr": "mariadb_perf_schema_digest_latency_seconds_total{job=\"$job\", instance=\"$instance\"}",
-              "legendFormat": "{{schema}}.{{digest}}",
+              "expr": "mariadb_perf_schema_digest_latency_seconds{job=\"$job\", instance=\"$instance\"} * on(job, instance, digest, schema) group_left(digest_text) mariadb_perf_schema_digest_info{job=\"$job\", instance=\"$instance\"}",
+              "legendFormat": "{{schema}}: {{digest_text}}",
               "refId": "A"
             }
           ],

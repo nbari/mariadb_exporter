@@ -145,7 +145,8 @@ mariadb_innodb_rows_updated	gauge	Number of rows updated in InnoDB tables
 mariadb_innodb_semaphore_wait_time_ms_total	gauge	Total semaphore wait time in milliseconds
 mariadb_innodb_semaphore_waits_total	gauge	Total number of semaphore waits
 mariadb_perf_schema_digest_errors_total	gauge	Total errors across statement digests
-mariadb_perf_schema_digest_latency_seconds	gauge	Top statement digests by total latency (seconds)
+mariadb_perf_schema_digest_info	gauge	Normalized statement text of each top digest, truncated (always 1)
+mariadb_perf_schema_digest_latency_seconds	gauge	Top statement digests by total latency (seconds), by digest hash
 mariadb_perf_schema_digest_latency_seconds_total	gauge	Total latency across statement digests in picoseconds converted to seconds
 mariadb_perf_schema_digest_rows_examined_total	gauge	Total rows examined across statement digests
 mariadb_perf_schema_digest_rows_sent_total	gauge	Total rows sent across statement digests

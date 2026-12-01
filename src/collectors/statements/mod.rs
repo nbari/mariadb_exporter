@@ -19,8 +19,14 @@ pub struct StatementsCollector {
     digest_rows_sent: IntGaugeVec,
     digest_latency_seconds: GaugeVec,
     top_digest_latencies: GaugeVec,
+    top_digest_info: IntGaugeVec,
     denied: DeniedOnce,
 }
+
+/// Longest `digest_text` label published, in characters. `DIGEST_TEXT` can run to
+/// `performance_schema_max_digest_length` (1024 bytes by default); the start of the
+/// normalized statement is enough to recognise it.
+const DIGEST_TEXT_LABEL_CHARS: usize = 120;
 
 impl StatementsCollector {
     #[must_use]
@@ -37,14 +43,25 @@ impl StatementsCollector {
             IntGaugeVec::new(Opts::new(name, help), &NO_LABELS).expect("valid statement metric")
         };
 
+        // Labelled by the digest hash, not the statement text: the text can be a kilobyte
+        // long, and every statement that enters the top 5 starts a new series.
         let top_digest_latencies = GaugeVec::new(
             Opts::new(
                 "mariadb_perf_schema_digest_latency_seconds",
-                "Top statement digests by total latency (seconds)",
+                "Top statement digests by total latency (seconds), by digest hash",
             ),
             &["digest", "schema"],
         )
         .expect("valid mariadb_perf_schema_digest_latency_seconds metric");
+
+        let top_digest_info = IntGaugeVec::new(
+            Opts::new(
+                "mariadb_perf_schema_digest_info",
+                "Normalized statement text of each top digest, truncated (always 1)",
+            ),
+            &["digest", "schema", "digest_text"],
+        )
+        .expect("valid mariadb_perf_schema_digest_info metric");
 
         Self {
             digest_total: g(
@@ -76,6 +93,7 @@ impl StatementsCollector {
             )
             .expect("valid mariadb_perf_schema_digest_latency_seconds_total metric"),
             top_digest_latencies,
+            top_digest_info,
             denied: DeniedOnce::default(),
         }
     }
@@ -106,6 +124,7 @@ impl Collector for StatementsCollector {
         registry.register(Box::new(self.digest_rows_sent.clone()))?;
         registry.register(Box::new(self.digest_latency_seconds.clone()))?;
         registry.register(Box::new(self.top_digest_latencies.clone()))?;
+        registry.register(Box::new(self.top_digest_info.clone()))?;
         Ok(())
     }
 
@@ -221,14 +240,15 @@ impl Collector for StatementsCollector {
                 format!(" WHERE SCHEMA_NAME IS NULL OR SCHEMA_NAME NOT IN ({placeholders})")
             };
             let query = format!(
-                "SELECT DIGEST_TEXT, SCHEMA_NAME, CAST(SUM_TIMER_WAIT AS UNSIGNED)
+                "SELECT DIGEST, DIGEST_TEXT, SCHEMA_NAME, CAST(SUM_TIMER_WAIT AS UNSIGNED)
                  FROM performance_schema.events_statements_summary_by_digest{user_excluded}
                  ORDER BY SUM_TIMER_WAIT DESC
                  LIMIT 5"
             );
-            let mut statement = sqlx::query_as::<_, (Option<String>, Option<String>, u64)>(
-                sqlx::AssertSqlSafe(query),
-            );
+            let mut statement = sqlx::query_as::<
+                _,
+                (Option<String>, Option<String>, Option<String>, u64),
+            >(sqlx::AssertSqlSafe(query));
             for schema in crate::collectors::util::get_excluded_databases() {
                 statement = statement.bind(schema.as_str());
             }
@@ -283,8 +303,11 @@ impl Collector for StatementsCollector {
             // Reset after the reads succeeded and immediately before publishing, so digests
             // that dropped out of the top-5 disappear without an error ever clearing them.
             self.top_digest_latencies.reset();
+            self.top_digest_info.reset();
 
-            for (digest, schema, latency_ps) in rows {
+            for (digest, text, schema, latency_ps) in rows {
+                // A NULL digest is the row that collects statements once the digest table
+                // is full.
                 let digest_label = digest.unwrap_or_else(|| "unknown".to_string());
                 let schema_label = schema.unwrap_or_else(|| "unknown".to_string());
                 #[allow(clippy::cast_precision_loss)]
@@ -292,6 +315,18 @@ impl Collector for StatementsCollector {
                 self.top_digest_latencies
                     .with_label_values(&[digest_label.as_str(), schema_label.as_str()])
                     .set(latency_seconds);
+                let text_label: String = text
+                    .unwrap_or_default()
+                    .chars()
+                    .take(DIGEST_TEXT_LABEL_CHARS)
+                    .collect();
+                self.top_digest_info
+                    .with_label_values(&[
+                        digest_label.as_str(),
+                        schema_label.as_str(),
+                        text_label.as_str(),
+                    ])
+                    .set(1);
             }
 
             Ok(Collected::Fresh)
@@ -307,6 +342,7 @@ impl Collector for StatementsCollector {
         self.digest_rows_sent.reset();
         self.digest_latency_seconds.reset();
         self.top_digest_latencies.reset();
+        self.top_digest_info.reset();
     }
 
     fn enabled_by_default(&self) -> bool {
