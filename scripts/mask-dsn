@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# Print a DSN with its credentials masked: everything before the last '@' of the
+# authority, and any password= query parameter. Used by the helper scripts, which must
+# never print a password.
+set -euo pipefail
+printf '%s\n' "${1-}" | sed -E 's#^([A-Za-z][A-Za-z0-9+.-]*://)[^/?#]*@#\1***@#; s#([?&]password=)[^&]*#\1***#g'
