@@ -114,7 +114,7 @@ Collectors are toggled with `--collector.<name>` or `--no-collector.<name>`.
 * `--collector.exporter` (enabled) – Exporter self-metrics (process, scrape, cardinality).
 * `--collector.innodb` – Advanced InnoDB metrics from `SHOW ENGINE INNODB STATUS`: LSN tracking, checkpoint age, active transactions, and semaphore waits where the server still reports them (before 10.6); adaptive hash index search counters from the global status.
 * `--collector.tls` – Whether the server accepts TLS (`@@have_ssl`), plus the TLS version, cipher and certificate dates seen on the exporter's own connection.
-* `--collector.query_response_time` – Buckets from `query_response_time` plugin.
+* `--collector.query_response_time` – Histogram from the `query_response_time` plugin: `le` buckets 0.1, 1.0 and 10.0 where the plugin has a boundary there (all three with the default `query_response_time_range_base = 10`), plus `+Inf`, `_count` and `_sum` (omitted while queries slower than the plugin's top bound report no time). Skipped while `query_response_time_stats` is off.
 * `--collector.statements` – Statement digest summaries/top latency from `performance_schema`.
 * `--collector.schema` – Table size/row estimates (largest 20 non-system tables).
 * `--collector.replication` – Replica role/lag/thread status, relay log size/pos, binlog file count, and per-channel replication metrics for multi-source replicas.

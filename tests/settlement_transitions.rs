@@ -321,3 +321,56 @@ async fn performance_schema_off_publishes_no_statement_or_lock_series() -> anyho
     pool.close().await;
     Ok(())
 }
+
+/// Collection switched off: with `query_response_time_stats = OFF` the plugin table keeps
+/// its last counts but stops growing, so the histogram must disappear rather than be served
+/// frozen as if no query had run since.
+#[tokio::test]
+async fn query_response_time_stats_off_clears_the_histogram() -> anyhow::Result<()> {
+    let Some((_container, pool)) =
+        isolated_server("query_response_time_stats_off_clears_the_histogram").await?
+    else {
+        return Ok(());
+    };
+
+    if sqlx::query("INSTALL SONAME 'query_response_time'")
+        .execute(&pool)
+        .await
+        .is_err()
+    {
+        eprintln!("query_response_time plugin not available in this image; skipping");
+        return Ok(());
+    }
+    sqlx::query("SET GLOBAL query_response_time_stats = ON")
+        .execute(&pool)
+        .await?;
+    sqlx::query("SELECT SLEEP(0.01)").execute(&pool).await?;
+
+    let collector = QueryResponseTimeCollector::new();
+    let registry = Registry::new();
+    collector.register_metrics(&registry)?;
+    collector.collect(&pool).await?;
+    assert_eq!(
+        published(
+            &registry,
+            "mariadb_info_schema_query_response_time_seconds_count"
+        ),
+        1,
+        "collecting: the count is published"
+    );
+
+    sqlx::query("SET GLOBAL query_response_time_stats = OFF")
+        .execute(&pool)
+        .await?;
+    collector.collect(&pool).await?;
+    for metric in [
+        "mariadb_info_schema_query_response_time_seconds_bucket",
+        "mariadb_info_schema_query_response_time_seconds_count",
+        "mariadb_info_schema_query_response_time_seconds_sum",
+    ] {
+        assert_eq!(published(&registry, metric), 0, "{metric} served frozen");
+    }
+
+    pool.close().await;
+    Ok(())
+}
