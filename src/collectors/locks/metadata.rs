@@ -63,6 +63,12 @@ impl Collector for MetadataLocksCollector {
     #[instrument(skip(self, pool), level = "debug", err, fields(sub_collector = "metadata_locks"))]
     fn collect_once<'a>(&'a self, pool: &'a MySqlPool) -> BoxFuture<'a, Result<Collected>> {
         Box::pin(async move {
+            if let Some(skipped) =
+                crate::collectors::util::performance_schema_gate(pool, &self.denied).await?
+            {
+                return Ok(skipped);
+            }
+
             let span = info_span!(
                 "db.query",
                 db.system = "mysql",

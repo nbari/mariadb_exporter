@@ -11,7 +11,8 @@
 #![allow(clippy::expect_used)]
 
 use mariadb_exporter::collectors::{
-    Collector, query_response_time::QueryResponseTimeCollector, userstat::UserStatCollector,
+    Collector, locks::LocksCollector, query_response_time::QueryResponseTimeCollector,
+    statements::StatementsCollector, userstat::UserStatCollector,
 };
 use nix::unistd::geteuid;
 use prometheus::Registry;
@@ -275,6 +276,47 @@ async fn userstat_enabled_to_disabled_clears_per_user_series() -> anyhow::Result
         0,
         "disabled userstat must remove every series it owned"
     );
+
+    pool.close().await;
+    Ok(())
+}
+
+/// `performance_schema` off — `MariaDB`'s default, and the stock image's — leaves its
+/// tables in place but empty. The statements and locks collectors once summed those empty
+/// tables and published zeros as if they were measurements; they must skip instead, so
+/// none of their series exist.
+#[tokio::test]
+async fn performance_schema_off_publishes_no_statement_or_lock_series() -> anyhow::Result<()> {
+    let Some((_container, pool)) =
+        isolated_server("performance_schema_off_publishes_no_statement_or_lock_series").await?
+    else {
+        return Ok(());
+    };
+
+    let enabled: i64 = sqlx::query_scalar("SELECT @@performance_schema")
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(
+        enabled, 0,
+        "the stock image runs with performance_schema off"
+    );
+
+    let statements = StatementsCollector::new();
+    let locks = LocksCollector::new();
+    let registry = Registry::new();
+    statements.register_metrics(&registry)?;
+    locks.register_metrics(&registry)?;
+    statements.collect(&pool).await?;
+    locks.collect(&pool).await?;
+
+    for metric in [
+        "mariadb_perf_schema_digest_total",
+        "mariadb_perf_schema_digest_latency_seconds_total",
+        "mariadb_perf_schema_metadata_lock_count",
+        "mariadb_perf_schema_table_lock_waits",
+    ] {
+        assert_eq!(published(&registry, metric), 0, "{metric} was published");
+    }
 
     pool.close().await;
     Ok(())

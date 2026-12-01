@@ -144,6 +144,44 @@ pub fn classify_query_error(error: &sqlx::Error) -> QueryFailure {
 #[derive(Debug, Clone, Default)]
 pub struct DeniedOnce(Arc<AtomicBool>);
 
+/// Gates a collector on `performance_schema` collecting data.
+///
+/// With `performance_schema` off — `MariaDB`'s default — its tables still exist but stay
+/// empty, so `COUNT(*)` and `SUM(..)` read `0` and would be published as if they were
+/// measurements. Returns `Some(Collected::Skipped)` when it is off, missing or unreadable,
+/// so the caller removes its series instead; `None` when the caller should go on.
+///
+/// # Errors
+///
+/// Returns an error when the check itself fails for a reason other than the variable
+/// being absent or unreadable.
+pub async fn performance_schema_gate(
+    pool: &sqlx::MySqlPool,
+    denied: &DeniedOnce,
+) -> Result<Option<crate::collectors::Collected>> {
+    match sqlx::query_scalar::<_, i64>("SELECT @@performance_schema")
+        .fetch_one(pool)
+        .await
+    {
+        Ok(0) => {
+            debug!("performance_schema is off; skipping");
+            Ok(Some(crate::collectors::Collected::Skipped))
+        }
+        Ok(_) => Ok(None),
+        Err(e) => match classify_query_error(&e) {
+            QueryFailure::Absent => {
+                debug!(error = %e, "@@performance_schema unavailable; skipping");
+                Ok(Some(crate::collectors::Collected::Skipped))
+            }
+            QueryFailure::Denied => {
+                denied.report("@@performance_schema", &e);
+                Ok(Some(crate::collectors::Collected::Skipped))
+            }
+            QueryFailure::Fault => Err(e.into()),
+        },
+    }
+}
+
 impl DeniedOnce {
     /// Report a denied optional source: `warn!` the first time, `debug!` afterwards.
     pub fn report(&self, source: &str, error: &sqlx::Error) {

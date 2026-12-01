@@ -291,9 +291,19 @@ impl ReplicaStatusCollector {
     ///
     /// An absent or unreadable table leaves the answer unknown (`None`) and the caller falls
     /// back to `SHOW SLAVE STATUS`; a genuine fault propagates, because a failed feature
-    /// probe is not evidence that the feature is missing.
+    /// probe is not evidence that the feature is missing. With `performance_schema` off the
+    /// table exists but is empty, which says nothing about replication, so that is unknown
+    /// too.
     async fn probe_configured(pool: &MySqlPool) -> Result<Option<bool>> {
         if !is_mariadb_version_at_least(100_600) {
+            return Ok(None);
+        }
+
+        let unread = DeniedOnce::default();
+        if crate::collectors::util::performance_schema_gate(pool, &unread)
+            .await?
+            .is_some()
+        {
             return Ok(None);
         }
 
