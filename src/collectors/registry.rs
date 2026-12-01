@@ -362,37 +362,40 @@ impl CollectorRegistry {
             scraper.increment_scrapes();
         }
 
-        // Quick connectivity check (does not guarantee every collector will succeed).
+        // Quick connectivity check (does not guarantee every collector will succeed). It
+        // reads the version, so a server upgraded in place, or a newer one taking over the
+        // address, is followed without a restart and without an extra round trip: the
+        // replication collector picks its probe by version.
         let connect_span = info_span!(
             "db.connectivity_check",
             otel.kind = "client",
             db.system = "mysql",
             db.operation = "SELECT",
-            db.statement = "SELECT 1"
+            db.statement = "SELECT VERSION()"
         );
 
-        let db_up = match sqlx::query("SELECT 1")
+        let db_up = match sqlx::query_scalar::<_, String>("SELECT VERSION()")
             .fetch_one(pool)
             .instrument(connect_span)
             .await
         {
-            Ok(_) => {
+            Ok(version_string) => {
                 self.mariadb_up_gauge.set(1.0);
 
-                // Initialize version if not already set (e.g. failed at startup)
-                if crate::collectors::util::get_mariadb_version() == 0 {
-                    let version_span = info_span!("db.version_init", otel.kind = "client");
-                    if let Ok(version_string) = sqlx::query_scalar::<_, String>("SELECT VERSION()")
-                        .fetch_one(pool)
-                        .instrument(version_span)
-                        .await
-                    {
-                        let version_num =
-                            crate::collectors::util::parse_mariadb_version(&version_string);
-                        crate::collectors::util::set_mariadb_version(version_num);
+                let version_num = crate::collectors::util::parse_mariadb_version(&version_string);
+                let previous = crate::collectors::util::get_mariadb_version();
+                if version_num > 0 && version_num != previous {
+                    crate::collectors::util::set_mariadb_version(version_num);
+                    if previous == 0 {
                         info!(
                             version = version_num,
                             "MariaDB version detected during collection"
+                        );
+                    } else {
+                        warn!(
+                            previous,
+                            version = version_num,
+                            "MariaDB server version changed; following it"
                         );
                     }
                 }
