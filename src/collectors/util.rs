@@ -185,6 +185,14 @@ pub fn get_excluded_databases() -> &'static [String] {
     }
 }
 
+/// `?` placeholders, one per excluded database, for a `NOT IN (..)` list whose values are
+/// then bound with [`get_excluded_databases`]. Empty when nothing is excluded, so callers
+/// omit the clause entirely: `NOT IN ()` is a syntax error.
+#[must_use]
+pub fn excluded_databases_placeholders() -> String {
+    vec!["?"; get_excluded_databases().len()].join(",")
+}
+
 /// Convenience check: is a given database name excluded?
 #[inline]
 #[must_use]

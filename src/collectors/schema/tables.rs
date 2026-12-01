@@ -75,17 +75,32 @@ impl TablesCollector {
             otel.kind = "client"
         );
 
+        // `--exclude-databases` names are user input, so they are bound, never formatted
+        // into the statement; only the placeholders are.
+        let placeholders = crate::collectors::util::excluded_databases_placeholders();
+        let user_excluded = if placeholders.is_empty() {
+            String::new()
+        } else {
+            format!(" AND TABLE_SCHEMA NOT IN ({placeholders})")
+        };
+
         let query = format!(
             "SELECT TABLE_SCHEMA, TABLE_NAME,
                     CAST(COALESCE(DATA_LENGTH,0) + COALESCE(INDEX_LENGTH,0) AS UNSIGNED) AS size_bytes,
                     CAST(COALESCE(TABLE_ROWS,0) AS UNSIGNED) as rows_est
              FROM information_schema.tables
-             WHERE TABLE_SCHEMA NOT IN ({excluded})
+             WHERE TABLE_SCHEMA NOT IN ({excluded}){user_excluded}
              ORDER BY size_bytes DESC
              LIMIT 20"
         );
 
-        let rows = match sqlx::query_as::<_, (String, String, u64, u64)>(sqlx::AssertSqlSafe(query))
+        let mut statement =
+            sqlx::query_as::<_, (String, String, u64, u64)>(sqlx::AssertSqlSafe(query));
+        for schema in crate::collectors::util::get_excluded_databases() {
+            statement = statement.bind(schema.as_str());
+        }
+
+        let rows = match statement
             .fetch_all(pool)
             .instrument(span)
             .await

@@ -182,12 +182,29 @@ impl Collector for StatementsCollector {
                 otel.kind = "client"
             );
 
-            let rows = match sqlx::query_as::<_, (Option<String>, Option<String>, u64)>(
+            // `--exclude-databases` keeps excluded schemas out of the `schema` label. Digests
+            // without a default schema have a NULL `SCHEMA_NAME` and are kept. The names are
+            // bound; only the placeholders are formatted into the statement.
+            let placeholders = crate::collectors::util::excluded_databases_placeholders();
+            let user_excluded = if placeholders.is_empty() {
+                String::new()
+            } else {
+                format!(" WHERE SCHEMA_NAME IS NULL OR SCHEMA_NAME NOT IN ({placeholders})")
+            };
+            let query = format!(
                 "SELECT DIGEST_TEXT, SCHEMA_NAME, CAST(SUM_TIMER_WAIT AS UNSIGNED)
-                 FROM performance_schema.events_statements_summary_by_digest
+                 FROM performance_schema.events_statements_summary_by_digest{user_excluded}
                  ORDER BY SUM_TIMER_WAIT DESC
-                 LIMIT 5",
-            )
+                 LIMIT 5"
+            );
+            let mut statement = sqlx::query_as::<_, (Option<String>, Option<String>, u64)>(
+                sqlx::AssertSqlSafe(query),
+            );
+            for schema in crate::collectors::util::get_excluded_databases() {
+                statement = statement.bind(schema.as_str());
+            }
+
+            let rows = match statement
             .fetch_all(pool)
             .instrument(top_span)
             .await
