@@ -52,7 +52,7 @@ pub async fn new(
     dsn: SecretString,
     config: CollectorConfig,
 ) -> Result<()> {
-    let pool = connect_pool(&dsn)?;
+    let pool = connect_pool(&dsn, config.scrape_timeout)?;
 
     if let Err(e) = initialize_version(&pool).await {
         warn!(
@@ -91,7 +91,15 @@ pub async fn new(
     closed
 }
 
-fn connect_pool(dsn: &SecretString) -> Result<sqlx::MySqlPool> {
+/// Builds the shared, lazily connected pool.
+///
+/// Every connection bounds its own statements on the server to `scrape_timeout`; see
+/// [`apply_session_bounds`].
+///
+/// # Errors
+///
+/// Returns an error if the DSN cannot be parsed.
+pub fn connect_pool(dsn: &SecretString, scrape_timeout: Duration) -> Result<sqlx::MySqlPool> {
     let db_dsn = dsn.expose_secret().to_string();
 
     let pool = MySqlPoolOptions::new()
@@ -100,11 +108,55 @@ fn connect_pool(dsn: &SecretString) -> Result<sqlx::MySqlPool> {
         .max_lifetime(Duration::from_mins(2))
         .acquire_timeout(Duration::from_secs(2))
         .test_before_acquire(true)
+        .after_connect(move |conn, _meta| {
+            Box::pin(async move {
+                apply_session_bounds(conn, scrape_timeout).await;
+                Ok(())
+            })
+        })
         .connect_lazy(&db_dsn)?;
 
     info!("Database pool initialized (lazy)");
 
     Ok(pool)
+}
+
+/// Bounds every statement of this connection on the server side.
+///
+/// When a scrape exceeds `--scrape.timeout-ms` the exporter drops its futures and closes
+/// the socket, but the server thread runs on until its statement finishes. One blocked on a
+/// metadata lock, such as an `information_schema` read during an `ALTER TABLE` or
+/// `FLUSH TABLES WITH READ LOCK`, would wait up to `lock_wait_timeout`, a day by default,
+/// and repeated scrapes would pile such threads up towards `max_connections`. So
+/// `max_statement_time` (`MariaDB`) and `lock_wait_timeout` are capped at the scrape budget.
+///
+/// Never fails the connection: a server that lacks one of the variables (`MySQL` has no
+/// `max_statement_time`) or refuses it still serves metrics, just without that bound.
+async fn apply_session_bounds(conn: &mut sqlx::MySqlConnection, scrape_timeout: Duration) {
+    let statement_seconds = scrape_timeout.as_secs_f64();
+    // `lock_wait_timeout` takes whole seconds, at least one.
+    let lock_seconds = scrape_timeout.as_millis().div_ceil(1000).max(1);
+
+    for (variable, value) in [
+        ("max_statement_time", format!("{statement_seconds:.3}")),
+        ("lock_wait_timeout", lock_seconds.to_string()),
+    ] {
+        // The values are formatted numbers, never user text.
+        let statement = format!("SET SESSION {variable} = {value}");
+        if let Err(e) = sqlx::raw_sql(sqlx::AssertSqlSafe(statement))
+            .execute(&mut *conn)
+            .await
+        {
+            if matches!(
+                crate::collectors::util::classify_query_error(&e),
+                crate::collectors::util::QueryFailure::Absent
+            ) {
+                tracing::debug!(variable, error = %e, "server has no such variable; not bounding it");
+            } else {
+                warn!(variable, error = %e, "could not bound exporter queries on the server");
+            }
+        }
+    }
 }
 
 async fn initialize_version(pool: &sqlx::MySqlPool) -> Result<()> {

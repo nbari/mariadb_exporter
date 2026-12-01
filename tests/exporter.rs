@@ -614,3 +614,43 @@ async fn health_is_answered_while_the_scrape_gate_is_held() -> Result<()> {
 
     Ok(())
 }
+
+/// Every pooled connection bounds its statements on the server to the scrape budget, so a
+/// scrape aborted by `--scrape.timeout-ms` cannot leave a server thread waiting on a lock
+/// for the server's default of a day.
+#[tokio::test]
+async fn pooled_connections_bound_statements_to_the_scrape_timeout() -> Result<()> {
+    let dsn = SecretString::from(common::get_test_dsn());
+    let pool =
+        mariadb_exporter::exporter::connect_pool(&dsn, std::time::Duration::from_millis(1_500))?;
+
+    let (statement_seconds, lock_seconds): (f64, u64) = sqlx::query_as(
+        "SELECT @@session.max_statement_time, CAST(@@session.lock_wait_timeout AS UNSIGNED)",
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert!(
+        (statement_seconds - 1.5).abs() < 1e-6,
+        "max_statement_time = {statement_seconds}"
+    );
+    assert_eq!(
+        lock_seconds, 2,
+        "lock_wait_timeout rounds up to whole seconds"
+    );
+
+    // A statement that outlives the budget is stopped by the server.
+    let slow = sqlx::query_scalar::<_, i64>("SELECT SLEEP(5)")
+        .fetch_one(&pool)
+        .await;
+    let interrupted = matches!(
+        &slow,
+        Err(sqlx::Error::Database(e)) if e.code().as_deref() == Some("70100")
+    );
+    assert!(
+        interrupted,
+        "expected max_statement_time to stop SLEEP(5): {slow:?}"
+    );
+
+    pool.close().await;
+    Ok(())
+}
