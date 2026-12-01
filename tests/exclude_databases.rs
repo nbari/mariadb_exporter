@@ -64,7 +64,9 @@ async fn seed_digest(dsn: &str, schema: &str) -> Result<()> {
         .execute(&mut conn)
         .await?;
     // Text protocol: the digest table records it like any client statement.
-    sqlx::raw_sql("SELECT SLEEP(0.3)").execute(&mut conn).await?;
+    sqlx::raw_sql("SELECT SLEEP(0.3)")
+        .execute(&mut conn)
+        .await?;
     conn.close().await?;
     Ok(())
 }

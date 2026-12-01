@@ -9,7 +9,11 @@ fn helper_scripts_never_print_dsn_credentials() -> anyhow::Result<()> {
             "review-",
             "mysql://***@127.0.0.1:41549/mysql",
         ),
-        ("mysql://root:root@127.0.0.1/mysql", "root:root", "mysql://***@127.0.0.1/mysql"),
+        (
+            "mysql://root:root@127.0.0.1/mysql",
+            "root:root",
+            "mysql://***@127.0.0.1/mysql",
+        ),
         (
             "mysql:///mysql?socket=/s&user=e&password=a@b&x=1",
             "a@b",
