@@ -161,8 +161,7 @@ async fn test_process_cpu_counter_never_decreases() -> Result<()> {
             .iter()
             .find(|f| f.name() == "mariadb_system_process_group_cpu_seconds_total")
             .and_then(|f| f.get_metric().first())
-            .map(|m| m.get_counter().value())
-            .unwrap_or_default()
+            .map_or_default(|m| m.get_counter().value())
     };
 
     collector.collect(&pool).await?;

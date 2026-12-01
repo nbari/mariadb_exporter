@@ -51,7 +51,7 @@ use std::sync::{
 use tracing::{debug, instrument, warn};
 
 #[cfg(target_os = "freebsd")]
-use sysinfo::System;
+use crate::collectors::host_system::LazySystem;
 
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use super::cpu::ticks_to_seconds;
@@ -311,27 +311,26 @@ fn sample_processes(source: ProcessMemorySource) -> Option<Vec<ProcSample>> {
 /// no cheap PSS, so memory is RSS (`Process::memory`) regardless of
 /// [`ProcessMemorySource`].
 ///
-/// Always returns `Some`: `sysinfo` reports an empty process list rather than a
-/// read failure, so there is no unreadable-source case to distinguish here.
+/// Returns `None` only when the `sysinfo` handle cannot be created, so the group keeps
+/// its last good values; otherwise `sysinfo` reports an empty process list rather than
+/// a read failure.
 ///
 /// Blocking, synchronous I/O: callers must run this on the blocking pool via
 /// [`blocking::offload_coalesced`], never inline on a runtime worker
 /// (`nbari/pg_exporter#35`).
 #[cfg(target_os = "freebsd")]
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "platform implementations share Option so Linux can report an unreadable process source"
-)]
-fn sample_processes(system: &Mutex<System>) -> Option<Vec<ProcSample>> {
+fn sample_processes(system: &Mutex<LazySystem>) -> Option<Vec<ProcSample>> {
     use sysinfo::{ProcessRefreshKind, ProcessesToUpdate};
 
-    let mut system = match system.lock() {
+    let mut guard = match system.lock() {
         Ok(guard) => guard,
         Err(poisoned) => {
             warn!("system process mutex was poisoned, recovering");
             poisoned.into_inner()
         }
     };
+    // Without a handle the process table cannot be read at all.
+    let system = guard.system_handle("system.process")?;
 
     system.refresh_processes_specifics(
         ProcessesToUpdate::All,
@@ -389,7 +388,7 @@ pub struct ProcessGroupCollector {
     /// Persistent `sysinfo` state for FreeBSD sampling (unused on Linux, which
     /// reads `/proc` directly).
     #[cfg(target_os = "freebsd")]
-    system: Arc<Mutex<System>>,
+    system: Arc<Mutex<LazySystem>>,
     /// Ensures the "unsupported platform" warning is logged at most once.
     unsupported_warned: Arc<AtomicBool>,
     /// Ensures the "unreadable process table" warning is logged at most once
@@ -457,7 +456,7 @@ impl ProcessGroupCollector {
             prev_cpu: Arc::new(Mutex::new(HashMap::new())),
             sample_slot: Arc::new(tokio::sync::Mutex::new(())),
             #[cfg(target_os = "freebsd")]
-            system: Arc::new(Mutex::new(System::new())),
+            system: Arc::new(Mutex::new(LazySystem::new())),
             unsupported_warned: Arc::new(AtomicBool::new(false)),
             unreadable_warned: Arc::new(AtomicBool::new(false)),
         }

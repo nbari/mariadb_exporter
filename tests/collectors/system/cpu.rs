@@ -55,8 +55,7 @@ async fn test_cpu_collector_collects_successfully() -> Result<()> {
         .iter()
         .find(|f| f.name() == "mariadb_system_cpu_cores")
         .and_then(|f| f.get_metric().first())
-        .map(|m| m.get_gauge().value())
-        .unwrap_or_default();
+        .map_or_default(|m| m.get_gauge().value());
     assert!(cores >= 1.0, "host should report at least one logical core");
 
     let load1 = families
@@ -128,13 +127,12 @@ async fn test_cpu_counters_never_decrease() -> Result<()> {
             .gather()
             .iter()
             .find(|f| f.name() == "mariadb_system_cpu_seconds_total")
-            .map(|f| {
+            .map_or_default(|f| {
                 f.get_metric()
                     .iter()
                     .map(|m| m.get_counter().value())
                     .sum::<f64>()
             })
-            .unwrap_or_default()
     };
 
     collector.collect(&pool).await?;

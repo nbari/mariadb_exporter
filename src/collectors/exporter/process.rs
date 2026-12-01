@@ -1,11 +1,11 @@
-use crate::collectors::{Collected, Collector, blocking};
+use crate::collectors::{Collected, Collector, blocking, host_system::LazySystem};
 use anyhow::Result;
 use futures::future::BoxFuture;
 use prometheus::{Gauge, IntGauge, Opts, Registry};
 use sqlx::MySqlPool;
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
-use sysinfo::{Pid, System};
+use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate};
 use tracing::{debug, instrument, warn};
 
 /// Monitors the `mariadb_exporter` process itself
@@ -25,7 +25,7 @@ pub struct ProcessCollector {
 }
 
 struct SystemState {
-    system: System,
+    system: LazySystem,
     last_refresh: Option<Instant>,
 }
 
@@ -79,8 +79,11 @@ impl ProcessCollector {
         ))
         .expect("mariadb_exporter_process_start_time_seconds");
 
-        let system = System::new_all();
-        let num_cpus = system.cpus().len().max(1);
+        // The handle starts empty and is created on first use. Do not pre-load all
+        // processes: only this process is ever refreshed, so nothing is read or kept for
+        // the rest of the host.
+        let system = LazySystem::new();
+        let num_cpus = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
 
         let system = Arc::new(Mutex::new(SystemState {
             system,
@@ -112,12 +115,17 @@ impl ProcessCollector {
     fn collect_stats(&self) {
         let now = Instant::now();
 
-        let mut state = match self.system.lock() {
+        let mut guard = match self.system.lock() {
             Ok(guard) => guard,
             Err(poisoned) => {
                 warn!("System mutex was poisoned, recovering");
                 poisoned.into_inner()
             }
+        };
+        let state = &mut *guard;
+        // Without a handle nothing can be sampled; every gauge keeps its last value.
+        let Some(system) = state.system.system_handle("metrics.process") else {
+            return;
         };
 
         let should_wait = state
@@ -125,7 +133,7 @@ impl ProcessCollector {
             .is_some_and(|last| now.duration_since(last) < sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
 
         if should_wait {
-            if let Some(process) = state.system.process(self.pid) {
+            if let Some(process) = system.process(self.pid) {
                 let rss = process.memory();
                 let vsz = process.virtual_memory();
 
@@ -137,10 +145,20 @@ impl ProcessCollector {
             return;
         }
 
-        state.system.refresh_all();
+        // Refresh only the exporter process, so no state is kept for unrelated PIDs.
+        // `sysinfo` 0.40 holds no `/proc/<pid>/stat` descriptor open between refreshes;
+        // earlier versions could keep one per indexed process on Linux.
+        system.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&[self.pid]),
+            true,
+            ProcessRefreshKind::nothing()
+                .with_memory()
+                .with_cpu()
+                .without_tasks(),
+        );
         state.last_refresh = Some(now);
 
-        if let Some(process) = state.system.process(self.pid) {
+        if let Some(process) = system.process(self.pid) {
             let cpu = f64::from(process.cpu_usage());
             self.cpu_percent.set(cpu);
 
@@ -301,5 +319,31 @@ mod tests {
 
         assert!(collector.resident_memory_bytes.get() > 0);
         assert!(collector.cpu_percent.get() >= 0.0);
+    }
+
+    /// Only the exporter's own PID is refreshed: a host-wide refresh would read every
+    /// process on each scrape and keep state for all of them.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn test_process_cache_kept_small_on_linux() {
+        let collector = ProcessCollector::new();
+        collector.collect_stats();
+
+        let mut state = match collector.system.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let system = state.system.system_handle("test");
+        assert!(system.is_some(), "collect_stats created the handle");
+        let Some(system) = system else {
+            return;
+        };
+
+        let process_count = system.processes().len();
+        assert!(system.process(collector.pid).is_some());
+        assert!(
+            process_count <= 8,
+            "expected a small process cache, got {process_count}"
+        );
     }
 }

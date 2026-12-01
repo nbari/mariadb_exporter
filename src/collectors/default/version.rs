@@ -1,10 +1,14 @@
-use crate::collectors::{Collected, Collector, util::normalize_mariadb_version};
+use crate::collectors::{Collected, Collector, blocking, util::normalize_mariadb_version};
 use anyhow::{Result, anyhow};
 use futures::future::BoxFuture;
 use prometheus::{IntGauge, IntGaugeVec, Opts, Registry};
 use sqlx::MySqlPool;
-use sysinfo::System;
-use tracing::{debug, info_span, instrument};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use sysinfo::{MemoryRefreshKind, System};
+use tracing::{debug, info_span, instrument, warn};
 use tracing_futures::Instrument as _;
 
 /// Handles `MariaDB` version metrics
@@ -13,6 +17,31 @@ pub struct VersionCollector {
     mariadb_version_info: IntGaugeVec,
     mariadb_version_num: IntGaugeVec,
     system_memory_total_bytes: IntGauge,
+    /// Set once the host's total memory has been read; it never changes afterwards.
+    total_memory_read: Arc<AtomicBool>,
+    /// Caps the one-time host memory read at one in-flight blocking task.
+    total_memory_slot: Arc<tokio::sync::Mutex<()>>,
+}
+
+/// Reads the host's total RAM. Only RAM is refreshed: `System::new_all()` would walk
+/// every process, disk and network interface on the host just to read one number.
+///
+/// Blocking: run it through [`blocking::offload_coalesced`]. `None` means `sysinfo` has no
+/// handle on this platform, which will not change while the process runs.
+fn read_host_total_memory() -> Option<u64> {
+    match System::new() {
+        Ok(mut system) => {
+            system.refresh_memory_specifics(MemoryRefreshKind::nothing().with_ram());
+            Some(system.total_memory())
+        }
+        Err(error) => {
+            warn!(
+                error = %error,
+                "host system information is unavailable; total memory is reported as 0"
+            );
+            None
+        }
+    }
 }
 
 impl Default for VersionCollector {
@@ -53,15 +82,12 @@ impl VersionCollector {
         ))
         .expect("mariadb_exporter_system_memory_total_bytes");
 
-        // Initialize system memory (static value)
-        let system = System::new_all();
-        let total_memory = system.total_memory();
-        system_memory_total_bytes.set(i64::try_from(total_memory).unwrap_or(0));
-
         Self {
             mariadb_version_info,
             mariadb_version_num,
             system_memory_total_bytes,
+            total_memory_read: Arc::new(AtomicBool::new(false)),
+            total_memory_slot: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
@@ -152,6 +178,33 @@ impl Collector for VersionCollector {
     #[instrument(skip(self, pool), level = "info", err, fields(collector = "version", otel.kind = "internal"))]
     fn collect_once<'a>(&'a self, pool: &'a MySqlPool) -> BoxFuture<'a, Result<Collected>> {
         Box::pin(async move {
+            // Host total memory is static, so it is read on the first scrape that gets to
+            // run the read and never again. It is a blocking OS read, so it goes to the
+            // blocking pool (`nbari/pg_exporter#35`), and it comes before the query so a
+            // database outage does not hold back a host value. Deliberately not `?`: a
+            // read that did not complete warns and is tried again on the next scrape.
+            if !self.total_memory_read.load(Ordering::Acquire) {
+                match blocking::offload_coalesced(
+                    "version.memory",
+                    &self.total_memory_slot,
+                    read_host_total_memory,
+                )
+                .await
+                {
+                    Ok(Some(total)) => {
+                        if let Some(total) = total {
+                            self.system_memory_total_bytes
+                                .set(i64::try_from(total).unwrap_or(i64::MAX));
+                        }
+                        self.total_memory_read.store(true, Ordering::Release);
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        warn!("collector.version host memory read did not complete: {error}");
+                    }
+                }
+            }
+
             let span = info_span!(
                 "db.query",
                 db.system = "mysql",

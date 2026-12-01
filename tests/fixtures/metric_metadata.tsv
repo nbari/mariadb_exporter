@@ -176,7 +176,7 @@ mariadb_system_cpu_seconds_total	counter	Cumulative host CPU time in seconds per
 mariadb_system_load1	gauge	Host load average over the last 1 minute
 mariadb_system_load15	gauge	Host load average over the last 15 minutes
 mariadb_system_load5	gauge	Host load average over the last 5 minutes
-mariadb_system_memory_available_bytes	gauge	Memory available for new allocations without swapping in bytes (equals free memory on FreeBSD/Windows)
+mariadb_system_memory_available_bytes	gauge	Memory available for new allocations without swapping in bytes (free plus reclaimable memory)
 mariadb_system_memory_free_bytes	gauge	Unused physical memory on the host in bytes
 mariadb_system_memory_total_bytes	gauge	Total physical memory on the host in bytes
 mariadb_system_memory_used_bytes	gauge	Used physical memory on the host in bytes

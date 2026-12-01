@@ -14,17 +14,17 @@
 //!
 //! On Linux, `available` is the kernel's `MemAvailable` (an estimate of memory
 //! obtainable without swapping, so it counts reclaimable page cache). On FreeBSD
-//! (and Windows) `sysinfo` reports `available == free`, which understates truly
-//! reclaimable memory; there, prefer `used`/`free` and treat the `available`
-//! series as a conservative floor.
+//! `sysinfo` (0.40 and later) adds the inactive and cache pages and the buffer space to
+//! the free pages; before 0.40 it reported `available == free`, which understated what
+//! could be reclaimed.
 
-use crate::collectors::{Collected, Collector, blocking};
+use crate::collectors::{Collected, Collector, blocking, host_system::LazySystem};
 use anyhow::Result;
 use futures::future::BoxFuture;
 use prometheus::{IntGauge, Opts, Registry};
 use sqlx::MySqlPool;
 use std::sync::{Arc, Mutex};
-use sysinfo::{MemoryRefreshKind, System};
+use sysinfo::MemoryRefreshKind;
 use tracing::{debug, instrument, warn};
 
 /// Converts a `u64` byte count into the `i64` a Prometheus `IntGauge` stores,
@@ -53,7 +53,7 @@ pub struct MemoryCollector {
     swap_total: IntGauge,
     swap_used: IntGauge,
     swap_free: IntGauge,
-    system: Arc<Mutex<System>>,
+    system: Arc<Mutex<LazySystem>>,
     /// Caps the collector at one in-flight blocking sample; see
     /// [`blocking::offload_coalesced`].
     sample_slot: Arc<tokio::sync::Mutex<()>>,
@@ -84,7 +84,7 @@ impl MemoryCollector {
         let available = IntGauge::with_opts(Opts::new(
             "mariadb_system_memory_available_bytes",
             "Memory available for new allocations without swapping in bytes \
-             (equals free memory on FreeBSD/Windows)",
+             (free plus reclaimable memory)",
         ))
         .expect("mariadb_system_memory_available_bytes");
 
@@ -118,10 +118,10 @@ impl MemoryCollector {
         ))
         .expect("mariadb_system_swap_free_bytes");
 
-        // System::new() starts empty; only memory is ever refreshed, so no
-        // process/CPU state is cached (avoiding the /proc FD growth that full
-        // process scans can cause on Linux).
-        let system = Arc::new(Mutex::new(System::new()));
+        // The handle is created on first use and starts empty; only memory is ever
+        // refreshed, so no process/CPU state is cached (avoiding the /proc FD growth
+        // that full process scans can cause on Linux).
+        let system = Arc::new(Mutex::new(LazySystem::new()));
 
         Self {
             total,
@@ -137,12 +137,16 @@ impl MemoryCollector {
     }
 
     fn collect_stats(&self) {
-        let mut system = match self.system.lock() {
+        let mut guard = match self.system.lock() {
             Ok(guard) => guard,
             Err(poisoned) => {
                 warn!("system memory mutex was poisoned, recovering");
                 poisoned.into_inner()
             }
+        };
+        // Without a handle there is nothing to read; the gauges keep their last values.
+        let Some(system) = guard.system_handle("system.memory") else {
+            return;
         };
 
         system.refresh_memory_specifics(MemoryRefreshKind::nothing().with_ram().with_swap());

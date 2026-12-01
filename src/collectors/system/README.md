@@ -56,6 +56,12 @@ series are **removed** rather than frozen at their last value.
 A swapless host reports `0` for the swap gauges. That is a factual reading, not a
 missing source, so the series stay published.
 
+> **FreeBSD memory note:** on FreeBSD `available` is the free pages plus the inactive
+> and cache pages and the buffer space. Releases up to 0.11.0 reported
+> `available == free` there, which understated reclaimable memory, so the series rises
+> on FreeBSD with the upgrade. Compute a memory-used ratio as
+> `(total - available) / total` on both platforms.
+
 > **Note:** the `default` collector already exports
 > `mariadb_exporter_system_memory_total_bytes` as part of the exporter's build /
 > self-observation metrics. `mariadb_system_memory_total_bytes` is the
