@@ -396,11 +396,8 @@ Run with container-backed integration (requires a container runtime):
 just test
 ```
 
-If you use rootless Podman, export `DOCKER_HOST` so `testcontainers` can connect:
-
-```bash
-export DOCKER_HOST="unix:///run/user/$UID/podman/podman.sock"
-```
+The isolated MariaDB tests use the Docker or Podman CLI and honor `DOCKER_HOST`.
+Rootless Podman can also run them directly with its local storage.
 
 Test with Unix socket connection (production-like setup):
 

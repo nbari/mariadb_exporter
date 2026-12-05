@@ -5,7 +5,7 @@
 mod common;
 
 use anyhow::Context;
-use common::containers::{container_start_failed, ensure_container_runtime_for_test};
+use common::containers::{Runtime, container_start_failed};
 use mariadb_exporter::collectors::default::replication::ReplicationCollector as DefaultReplicationCollector;
 use mariadb_exporter::collectors::replication::ReplicationCollector;
 use mariadb_exporter::collectors::util::set_base_connect_options_from_dsn;
@@ -16,56 +16,25 @@ use prometheus::{Registry, proto::MetricFamily};
 use secrecy::SecretString;
 use sqlx::MySqlPool;
 use sqlx::Row;
-use sqlx::mysql::{MySqlPoolOptions, MySqlRow};
-use std::collections::HashSet;
-use std::env;
+use sqlx::mysql::MySqlRow;
 use std::time::Duration;
-use testcontainers_modules::mariadb::Mariadb;
-use testcontainers_modules::testcontainers::{
-    ContainerAsync, ImageExt, core::IntoContainerPort, runners::AsyncRunner,
-};
 use tokio::time::sleep;
 use ulid::Ulid;
 
 const MARIADB_LTS_TAG: &str = "11.8";
 
-const MASTER_CONF: &str = r"[mariadb]
-server_id=1
-log_bin=mysql-bin
-binlog_format=ROW
-";
-
-const REPLICA_CONF: &str = r"[mariadb]
-server_id=2
-relay_log=relay-bin
-read_only=ON
-";
-
 #[tokio::test]
 async fn collect_metrics_from_mariadb_container() -> anyhow::Result<()> {
-    if !ensure_container_runtime_for_test("collect_metrics_from_mariadb_container")? {
+    let test = "collect_metrics_from_mariadb_container";
+    let Some(runtime) = Runtime::for_test(test)? else {
         return Ok(());
-    }
-
-    let container = match Mariadb::default()
-        .with_tag(MARIADB_LTS_TAG)
-        .with_env_var("MARIADB_ROOT_PASSWORD", "root")
-        .with_env_var("MARIADB_ROOT_HOST", "%")
-        .start()
-        .await
-    {
-        Ok(container) => container,
-        Err(e) => {
-            return container_start_failed("collect_metrics_from_mariadb_container", &e);
-        }
     };
-
-    let port = container.get_host_port_ipv4(3306.tcp()).await?;
-    let host = container.get_host().await?.to_string();
-    let pool = connect_with_candidates(&host, port, "test").await?;
-
-    let dsn = format!("mysql://root@{host}:{port}/test");
-    set_base_connect_options_from_dsn(&SecretString::from(dsn.clone()))?;
+    let container = match runtime.start(MARIADB_LTS_TAG, &[], &[]).await {
+        Ok(container) => container,
+        Err(error) => return container_start_failed(test, &error),
+    };
+    let pool = container.pool("test").await?;
+    set_base_connect_options_from_dsn(&SecretString::from(container.dsn("test")))?;
 
     let config =
         CollectorConfig::new().with_enabled(&["default".to_string(), "exporter".to_string()]);
@@ -83,35 +52,6 @@ async fn collect_metrics_from_mariadb_container() -> anyhow::Result<()> {
     );
 
     Ok(())
-}
-
-async fn start_mariadb_with_conf(
-    network: &str,
-    name: &str,
-    conf: &str,
-) -> anyhow::Result<ContainerAsync<Mariadb>> {
-    Mariadb::default()
-        .with_tag(MARIADB_LTS_TAG)
-        .with_env_var("MARIADB_ALLOW_EMPTY_ROOT_PASSWORD", "1")
-        .with_env_var("MARIADB_ROOT_HOST", "%")
-        .with_copy_to(
-            "/etc/mysql/mariadb.conf.d/replication.cnf",
-            conf.as_bytes().to_vec(),
-        )
-        .with_network(network)
-        .with_container_name(name)
-        .start()
-        .await
-        .map_err(Into::into)
-}
-
-async fn pool_for_container(
-    container: &ContainerAsync<Mariadb>,
-    db: &str,
-) -> anyhow::Result<MySqlPool> {
-    let port = container.get_host_port_ipv4(3306.tcp()).await?;
-    let host = container.get_host().await?.to_string();
-    connect_with_candidates(&host, port, db).await
 }
 
 async fn master_log_position(pool: &MySqlPool) -> anyhow::Result<(String, u64)> {
@@ -769,82 +709,52 @@ async fn assert_channel_labels_disappear_when_replication_is_reset(
 
 #[tokio::test]
 async fn replication_lag_from_mariadb_11_8_primary_replica_pair() -> anyhow::Result<()> {
-    if !ensure_container_runtime_for_test("replication_lag_from_mariadb_11_8_primary_replica_pair")?
-    {
+    let test = "replication_lag_from_mariadb_11_8_primary_replica_pair";
+    let Some(runtime) = Runtime::for_test(test)? else {
         return Ok(());
-    }
-
-    let suffix = Ulid::generate().to_string().to_lowercase();
-    let network = format!("mariadb-repl-{suffix}");
-    let master_name = format!("mariadb-master-{suffix}");
-    let replica_name = format!("mariadb-replica-{suffix}");
-
-    let master = match start_mariadb_with_conf(&network, &master_name, MASTER_CONF).await {
-        Ok(container) => container,
-        Err(e) => {
-            return container_start_failed("replication test", &e);
-        }
     };
-
-    let replica = match start_mariadb_with_conf(&network, &replica_name, REPLICA_CONF).await {
+    let network = runtime.network()?;
+    let primary_args = ["--network", &network.name, "--network-alias", "primary"];
+    let master = match runtime
+        .start(
+            MARIADB_LTS_TAG,
+            &primary_args,
+            &[
+                "mariadbd",
+                "--server-id=1",
+                "--log-bin=mysql-bin",
+                "--binlog-format=ROW",
+            ],
+        )
+        .await
+    {
         Ok(container) => container,
-        Err(e) => {
-            return container_start_failed("replication test", &e);
-        }
+        Err(error) => return container_start_failed(test, &error),
     };
-
-    let master_pool = pool_for_container(&master, "mysql").await?;
-    let replica_pool = pool_for_container(&replica, "mysql").await?;
+    let replica = match runtime
+        .start(
+            MARIADB_LTS_TAG,
+            &["--network", &network.name],
+            &[
+                "mariadbd",
+                "--server-id=2",
+                "--relay-log=relay-bin",
+                "--read-only=ON",
+            ],
+        )
+        .await
+    {
+        Ok(container) => container,
+        Err(error) => return container_start_failed(test, &error),
+    };
+    let master_pool = master.pool("mysql").await?;
+    let replica_pool = replica.pool("mysql").await?;
 
     assert_server_version_prefix(&master_pool, MARIADB_LTS_TAG, "primary").await?;
     assert_server_version_prefix(&replica_pool, MARIADB_LTS_TAG, "replica").await?;
 
-    configure_replica_from_master(&master_pool, &replica_pool, &master_name).await?;
+    configure_replica_from_master(&master_pool, &replica_pool, "primary").await?;
     verify_replica_role_and_lag_semantics(&master_pool, &replica_pool).await?;
 
     Ok(())
-}
-
-async fn connect_with_candidates(
-    host: &str,
-    port: u16,
-    db: &str,
-) -> anyhow::Result<sqlx::MySqlPool> {
-    let mut tried = Vec::new();
-    let mut candidates = HashSet::new();
-
-    if let Ok(pass) = env::var("MARIADB_ROOT_PASSWORD") {
-        candidates.insert(pass);
-    }
-    if let Ok(pass) = env::var("MARIADB_PASSWORD") {
-        candidates.insert(pass);
-    }
-    candidates.insert("root".to_string());
-    candidates.insert("test".to_string());
-    candidates.insert(String::new());
-
-    let mut last_err = None;
-    for pass in candidates {
-        let dsn = if pass.is_empty() {
-            format!("mysql://root@{host}:{port}/{db}")
-        } else {
-            format!("mysql://root:{pass}@{host}:{port}/{db}")
-        };
-        tried.push(dsn.clone());
-
-        match MySqlPoolOptions::new()
-            .min_connections(1)
-            .max_connections(3)
-            .acquire_timeout(Duration::from_secs(20))
-            .connect(&dsn)
-            .await
-        {
-            Ok(pool) => return Ok(pool),
-            Err(e) => last_err = Some(e),
-        }
-    }
-
-    Err(anyhow::anyhow!(
-        "Failed to connect using candidates: {tried:?}, last error: {last_err:?}"
-    ))
 }

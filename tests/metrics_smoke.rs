@@ -13,12 +13,9 @@ mod test_dsn;
 use sqlx::mysql::MySqlPoolOptions;
 use std::collections::HashSet;
 use std::env;
-use std::path::Path;
 use std::time::Duration;
-use testcontainers_modules::mariadb::Mariadb;
-use testcontainers_modules::testcontainers::{
-    ImageExt, core::IntoContainerPort, runners::AsyncRunner,
-};
+#[path = "common/containers.rs"]
+mod containers;
 
 #[tokio::test]
 async fn metrics_smoke_includes_optional_collectors() -> anyhow::Result<()> {
@@ -30,77 +27,17 @@ async fn metrics_smoke_includes_optional_collectors() -> anyhow::Result<()> {
         return run_assertions(pool, &[]).await;
     }
 
-    if !Path::new("/var/run/docker.sock").exists() {
-        eprintln!("Docker socket not available, skipping metrics smoke test");
+    let test = "metrics_smoke_includes_optional_collectors";
+    let Some(runtime) = containers::Runtime::for_test(test)? else {
         return Ok(());
-    }
-
-    let container = match Mariadb::default()
-        .with_env_var("MARIADB_ROOT_PASSWORD", "root")
-        .with_env_var("MARIADB_ROOT_HOST", "%")
-        .start()
-        .await
-    {
-        Ok(container) => container,
-        Err(e) => {
-            eprintln!("Skipping metrics smoke test: {e}");
-            return Ok(());
-        }
     };
-
-    let port = container.get_host_port_ipv4(3306.tcp()).await?;
-    let host = container.get_host().await?.to_string();
-    let pool = connect_with_candidates(&host, port, "mysql").await?;
-
-    set_base_connect_options_from_dsn(&SecretString::from(format!(
-        "mysql://root@{host}:{port}/mysql"
-    )))?;
-
+    let container = match runtime.start("11.3", &[], &[]).await {
+        Ok(container) => container,
+        Err(error) => return containers::container_start_failed(test, &error),
+    };
+    let pool = container.pool("mysql").await?;
+    set_base_connect_options_from_dsn(&SecretString::from(container.dsn("mysql")))?;
     run_assertions(pool, &[]).await
-}
-
-async fn connect_with_candidates(
-    host: &str,
-    port: u16,
-    db: &str,
-) -> anyhow::Result<sqlx::MySqlPool> {
-    let mut tried = Vec::new();
-    let mut candidates = HashSet::new();
-
-    if let Ok(pass) = env::var("MARIADB_ROOT_PASSWORD") {
-        candidates.insert(pass);
-    }
-    if let Ok(pass) = env::var("MARIADB_PASSWORD") {
-        candidates.insert(pass);
-    }
-    candidates.insert("root".to_string());
-    candidates.insert("test".to_string());
-    candidates.insert(String::new());
-
-    let mut last_err = None;
-    for pass in candidates {
-        let dsn = if pass.is_empty() {
-            format!("mysql://root@{host}:{port}/{db}")
-        } else {
-            format!("mysql://root:{pass}@{host}:{port}/{db}")
-        };
-        tried.push(dsn.clone());
-
-        match MySqlPoolOptions::new()
-            .min_connections(1)
-            .max_connections(3)
-            .acquire_timeout(Duration::from_secs(20))
-            .connect(&dsn)
-            .await
-        {
-            Ok(pool) => return Ok(pool),
-            Err(e) => last_err = Some(e),
-        }
-    }
-
-    Err(anyhow::anyhow!(
-        "Failed to connect using candidates: {tried:?}, last error: {last_err:?}"
-    ))
 }
 
 async fn connect_with_candidates_from_dsn(dsn: &str) -> anyhow::Result<sqlx::MySqlPool> {

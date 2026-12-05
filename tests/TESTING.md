@@ -142,11 +142,8 @@ just test
 just stop-containers
 ```
 
-For rootless Podman with `testcontainers`, export:
-
-```bash
-export DOCKER_HOST="unix:///run/user/$UID/podman/podman.sock"
-```
+The isolated MariaDB tests use the Docker or Podman CLI and honor `DOCKER_HOST`.
+Rootless Podman can also run them directly with its local storage.
 
 ### CI Testing
 

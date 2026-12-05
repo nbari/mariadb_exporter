@@ -4,20 +4,16 @@
 mod common;
 
 use anyhow::{Context, Result, ensure};
+use common::containers::{MariaDb, Runtime};
 use mariadb_exporter::collectors::COLLECTOR_NAMES;
 use sqlx::{Connection, MySqlConnection};
 use std::{process::Stdio, time::Duration};
-use testcontainers_modules::testcontainers::{
-    ContainerAsync, GenericImage, ImageExt,
-    core::{IntoContainerPort, WaitFor},
-    runners::AsyncRunner,
-};
 use tokio::{
     process::{Child, Command},
     time::{sleep, timeout},
 };
 
-async fn start_mariadb() -> Result<ContainerAsync<GenericImage>> {
+async fn start_mariadb(runtime: Runtime) -> Result<MariaDb> {
     let startup = r"
         openssl req -new -x509 -nodes -newkey rsa:2048 -days 1 \
             -subj /CN=localhost -keyout /tmp/server.key -out /tmp/server.crt
@@ -27,15 +23,9 @@ async fn start_mariadb() -> Result<ContainerAsync<GenericImage>> {
             --ssl-cert=/tmp/server.crt --ssl-key=/tmp/server.key \
             --tls-version=TLSv1.3 --log-warnings=2
     ";
-    Ok(GenericImage::new("mariadb", "11.4")
-        .with_entrypoint("sh")
-        .with_exposed_port(3306.tcp())
-        .with_wait_for(WaitFor::message_on_stderr("port: 3306"))
-        .with_env_var("MARIADB_ROOT_PASSWORD", "root")
-        .with_env_var("MARIADB_ROOT_HOST", "%")
-        .with_cmd(["-ec", startup])
-        .start()
-        .await?)
+    runtime
+        .start("11.4", &["--entrypoint", "sh"], &["-ec", startup])
+        .await
 }
 
 async fn aborted_clients(admin: &mut MySqlConnection) -> Result<u64> {
@@ -182,14 +172,13 @@ async fn run_exporter(dsn: &str, admin: &mut MySqlConnection) -> Result<()> {
 
 #[tokio::test]
 async fn sigterm_closes_plaintext_and_tls_sessions_cleanly() -> Result<()> {
-    if !common::containers::ensure_container_runtime_for_test(
-        "sigterm_closes_plaintext_and_tls_sessions_cleanly",
-    )? {
+    let Some(runtime) = Runtime::for_test("sigterm_closes_plaintext_and_tls_sessions_cleanly")?
+    else {
         return Ok(());
-    }
-    let container = start_mariadb().await?;
-    let host = container.get_host().await?;
-    let port = container.get_host_port_ipv4(3306.tcp()).await?;
+    };
+    let container = start_mariadb(runtime).await?;
+    let host = &container.host;
+    let port = container.port;
     let mut admin = MySqlConnection::connect(&format!(
         "mysql://root:root@{host}:{port}/mysql?ssl-mode=DISABLED",
     ))
@@ -226,7 +215,7 @@ async fn sigterm_closes_plaintext_and_tls_sessions_cleanly() -> Result<()> {
     .await;
     let closed = admin.close().await;
     if let Err(error) = result {
-        let logs = String::from_utf8_lossy(&container.stderr_to_vec().await?).into_owned();
+        let logs = container.logs()?;
         return Err(error.context(format!("MariaDB logs:\n{logs}")));
     }
     closed?;

@@ -14,130 +14,10 @@ use mariadb_exporter::collectors::{
     Collector, locks::LocksCollector, query_response_time::QueryResponseTimeCollector,
     statements::StatementsCollector, userstat::UserStatCollector,
 };
-use nix::unistd::geteuid;
 use prometheus::Registry;
-use sqlx::MySqlPool;
-use sqlx::mysql::MySqlPoolOptions;
-use std::env;
-use std::path::Path;
-use std::time::Duration;
-use testcontainers_modules::mariadb::Mariadb;
-use testcontainers_modules::testcontainers::{
-    ContainerAsync, ImageExt, core::IntoContainerPort, runners::AsyncRunner,
-};
 
-const MARIADB_LTS_TAG: &str = "11.8";
-
-fn socket_exists(host: &str) -> bool {
-    host.strip_prefix("unix://")
-        .is_none_or(|path| Path::new(path).exists())
-}
-
-fn find_container_runtime() -> Option<String> {
-    if let Ok(existing) = env::var("DOCKER_HOST")
-        && !existing.is_empty()
-        && socket_exists(&existing)
-    {
-        return Some(existing);
-    }
-
-    let uid = geteuid().as_raw();
-    let candidates = [
-        "unix:///var/run/docker.sock".to_string(),
-        format!("unix:///run/user/{uid}/podman/podman.sock"),
-        "unix:///run/podman/podman.sock".to_string(),
-        "unix:///var/run/podman/podman.sock".to_string(),
-    ];
-    candidates.into_iter().find(|c| socket_exists(c))
-}
-
-fn container_runtime_required() -> bool {
-    env::var("CI").is_ok_and(|v| v.eq_ignore_ascii_case("true"))
-        || env::var("MARIADB_EXPORTER_REQUIRE_TESTCONTAINERS")
-            .is_ok_and(|v| matches!(v.as_str(), "1" | "true" | "TRUE"))
-}
-
-/// Number of times a container start is attempted before it is treated as a real failure.
-const START_ATTEMPTS: u32 = 3;
-
-/// Starts the pinned `MariaDB` image, retrying transient failures.
-///
-/// Pulling the image reaches out to a registry, and that hop fails intermittently in CI
-/// (`bytes remaining on stream`). Such a fault says nothing about the code under test, so
-/// retry it a bounded number of times instead of failing the build. A container that still
-/// refuses to start after every attempt is reported to the caller unchanged, which keeps
-/// `container_runtime_required()` strict: a genuinely broken runtime is still an error and
-/// is never silently skipped in CI.
-async fn start_with_retry(test_name: &str) -> anyhow::Result<ContainerAsync<Mariadb>> {
-    let mut last_error = None;
-
-    for attempt in 1..=START_ATTEMPTS {
-        match Mariadb::default()
-            .with_tag(MARIADB_LTS_TAG)
-            .with_env_var("MARIADB_ROOT_PASSWORD", "root")
-            .with_env_var("MARIADB_ROOT_HOST", "%")
-            .start()
-            .await
-        {
-            Ok(container) => return Ok(container),
-            Err(e) => {
-                if attempt < START_ATTEMPTS {
-                    eprintln!(
-                        "starting MariaDB for {test_name} failed (attempt {attempt}/{START_ATTEMPTS}): {e}; retrying"
-                    );
-                    tokio::time::sleep(Duration::from_secs(u64::from(attempt) * 5)).await;
-                }
-                last_error = Some(e);
-            }
-        }
-    }
-
-    Err(last_error.map_or_else(
-        || anyhow::anyhow!("container start reported neither success nor failure"),
-        anyhow::Error::from,
-    ))
-}
-
-/// Starts a dedicated `MariaDB` container and returns it with a pool bound to it.
-///
-/// Returns `Ok(None)` when the environment has no usable container runtime, so the caller
-/// can report an explicit, environment-driven skip.
-async fn isolated_server(
-    test_name: &str,
-) -> anyhow::Result<Option<(ContainerAsync<Mariadb>, MySqlPool)>> {
-    if find_container_runtime().is_none() {
-        let message =
-            format!("no container runtime socket found (Podman or Docker), cannot run {test_name}");
-        if container_runtime_required() {
-            anyhow::bail!("{message}");
-        }
-        eprintln!("{message}; skipping");
-        return Ok(None);
-    }
-
-    let container = match start_with_retry(test_name).await {
-        Ok(container) => container,
-        Err(e) => {
-            if container_runtime_required() {
-                anyhow::bail!("failed to start MariaDB for {test_name}: {e}");
-            }
-            eprintln!("failed to start MariaDB for {test_name} ({e}); skipping");
-            return Ok(None);
-        }
-    };
-
-    let port = container.get_host_port_ipv4(3306.tcp()).await?;
-    let host = container.get_host().await?.to_string();
-
-    let pool = MySqlPoolOptions::new()
-        .min_connections(1)
-        .max_connections(3)
-        .acquire_timeout(Duration::from_secs(30))
-        .connect(&format!("mysql://root:root@{host}:{port}/mysql"))
-        .await?;
-
-    Ok(Some((container, pool)))
-}
+#[path = "common/containers.rs"]
+mod containers;
 
 fn published(registry: &Registry, metric: &str) -> usize {
     registry
@@ -156,8 +36,11 @@ fn published(registry: &Registry, metric: &str) -> usize {
 /// worse than no histogram at all.
 #[tokio::test]
 async fn plugin_installed_to_removed_clears_the_whole_histogram() -> anyhow::Result<()> {
-    let Some((_container, pool)) =
-        isolated_server("plugin_installed_to_removed_clears_the_whole_histogram").await?
+    let Some((_container, pool)) = containers::isolated_mariadb(
+        "plugin_installed_to_removed_clears_the_whole_histogram",
+        &[],
+    )
+    .await?
     else {
         return Ok(());
     };
@@ -239,7 +122,8 @@ async fn plugin_installed_to_removed_clears_the_whole_histogram() -> anyhow::Res
 #[tokio::test]
 async fn userstat_enabled_to_disabled_clears_per_user_series() -> anyhow::Result<()> {
     let Some((_container, pool)) =
-        isolated_server("userstat_enabled_to_disabled_clears_per_user_series").await?
+        containers::isolated_mariadb("userstat_enabled_to_disabled_clears_per_user_series", &[])
+            .await?
     else {
         return Ok(());
     };
@@ -287,8 +171,11 @@ async fn userstat_enabled_to_disabled_clears_per_user_series() -> anyhow::Result
 /// none of their series exist.
 #[tokio::test]
 async fn performance_schema_off_publishes_no_statement_or_lock_series() -> anyhow::Result<()> {
-    let Some((_container, pool)) =
-        isolated_server("performance_schema_off_publishes_no_statement_or_lock_series").await?
+    let Some((_container, pool)) = containers::isolated_mariadb(
+        "performance_schema_off_publishes_no_statement_or_lock_series",
+        &[],
+    )
+    .await?
     else {
         return Ok(());
     };
@@ -328,7 +215,8 @@ async fn performance_schema_off_publishes_no_statement_or_lock_series() -> anyho
 #[tokio::test]
 async fn query_response_time_stats_off_clears_the_histogram() -> anyhow::Result<()> {
     let Some((_container, pool)) =
-        isolated_server("query_response_time_stats_off_clears_the_histogram").await?
+        containers::isolated_mariadb("query_response_time_stats_off_clears_the_histogram", &[])
+            .await?
     else {
         return Ok(());
     };

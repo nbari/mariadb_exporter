@@ -8,8 +8,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 **After 0.12.0, the notes for each version are on its
 [GitHub release](https://github.com/nbari/mariadb_exporter/releases)**: the release
 workflow writes them from the commit subjects since the previous release, so they always
-match what shipped (see [RELEASING.md](RELEASING.md)). This file keeps the history up to
-0.12.0.
+match what shipped (see [RELEASING.md](RELEASING.md)). This file records pending changes
+and release history through 0.12.0.
+
+## [0.12.1]
+
+### Fixed
+
+- Updated the yanked `pin-project-lite` 0.2.18 to 0.2.19 so the security audit passes.
+- Removed the last `chrono` entry from `Cargo.lock` by switching the MariaDB integration tests to the Docker or Podman CLI. The exporter already uses `jiff` for TLS certificate timestamps.
 
 ## [0.12.0] - 2026-12-01
 
