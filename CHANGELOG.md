@@ -17,6 +17,8 @@ and release history through 0.12.0.
 
 - Updated the yanked `pin-project-lite` 0.2.18 to 0.2.19 so the security audit passes.
 - Removed the last `chrono` entry from `Cargo.lock` by switching the MariaDB integration tests to the Docker or Podman CLI. The exporter already uses `jiff` for TLS certificate timestamps.
+- Fixed dashboard validation on servers that omit InnoDB semaphore counters, metadata lock counts, or replica relay log positions.
+- Set the Grafana dashboard's default refresh interval to one minute so it can be imported into workspaces that require at least 60 seconds between refreshes.
 
 ## [0.12.0] - 2026-12-01
 

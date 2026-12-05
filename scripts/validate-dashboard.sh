@@ -123,11 +123,13 @@ echo "✓  Step 5: Validating dashboard metrics..."
 # their presence in a live scrape depends on the server.
 cat > /tmp/validate_dashboard_optional.txt << 'EOF'
 mariadb_metadata_lock_info_count
+mariadb_perf_schema_metadata_lock_count
 mariadb_perf_schema_table_lock_waits
 mariadb_info_schema_query_response_time_seconds_bucket
 mariadb_info_schema_query_response_time_seconds_count
 mariadb_info_schema_query_response_time_seconds_sum
 mariadb_primary_binlog_files
+mariadb_replica_relay_log_pos
 mariadb_innodb_adaptive_hash_searches_total
 mariadb_innodb_adaptive_hash_searches_btree_total
 mariadb_global_status_connection_errors_refused
@@ -140,6 +142,7 @@ mariadb_innodb_rows_deleted
 mariadb_innodb_rows_inserted
 mariadb_innodb_rows_read
 mariadb_innodb_rows_updated
+mariadb_innodb_semaphore_waits_total
 EOF
 sort -o /tmp/validate_dashboard_optional.txt /tmp/validate_dashboard_optional.txt
 
