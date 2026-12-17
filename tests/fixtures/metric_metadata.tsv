@@ -83,6 +83,7 @@ mariadb_global_variables_have_openssl	gauge	Server built with OpenSSL (1/0)
 mariadb_global_variables_have_ssl	gauge	Server has SSL available (1/0)
 mariadb_global_variables_max_connections	gauge	Maximum number of simultaneous client connections allowed
 mariadb_global_variables_performance_schema	gauge	Performance schema enabled (1/0)
+mariadb_info_schema_auto_increment_used_ratio	gauge	Share of the column type's range that AUTO_INCREMENT has used, for the columns closest to the end; at 1 the next insert fails
 mariadb_info_schema_query_response_time_seconds_bucket	counter	Cumulative counters for query response time histogram buckets
 mariadb_info_schema_query_response_time_seconds_count	counter	Total count of queries tracked
 mariadb_info_schema_query_response_time_seconds_sum	counter	Total sum of query response times in seconds
@@ -145,6 +146,7 @@ mariadb_innodb_rows_read	gauge	Number of rows read from InnoDB tables
 mariadb_innodb_rows_updated	gauge	Number of rows updated in InnoDB tables
 mariadb_innodb_semaphore_wait_time_ms_total	gauge	Sum of how long the threads now waiting on a semaphore have waited, in milliseconds (current waits, not cumulative)
 mariadb_innodb_semaphore_waits_total	gauge	Total number of semaphore waits
+mariadb_metadata_lock_info_count	gauge	Count of metadata locks by mode and type (metadata_lock_info plugin)
 mariadb_perf_schema_digest_errors_total	gauge	Total errors across statement digests
 mariadb_perf_schema_digest_info	gauge	Normalized statement text of each top digest, truncated (always 1)
 mariadb_perf_schema_digest_latency_seconds	gauge	Top statement digests by total latency (seconds), by digest hash

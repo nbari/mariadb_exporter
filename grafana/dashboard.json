@@ -9587,6 +9587,194 @@
         "x": 0,
         "y": 366
       },
+      "id": 2200,
+      "panels": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "description": "GOAL: See which AUTO_INCREMENT columns are closest to the last value their type holds. The value is (next value - 1) / last value of the type; at 100% the next insert into the table fails. Only the 20 columns with the highest share are shown, from tables the exporter's account can see. ACTIONS: Above 75%, plan a change to a wider type (for example INT to BIGINT, or signed to unsigned) before the column runs out; on a large table that is a table rebuild. SEQUENCE objects are not measured.",
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "thresholds"
+              },
+              "mappings": [],
+              "max": 1,
+              "min": 0,
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green",
+                    "value": null
+                  },
+                  {
+                    "color": "yellow",
+                    "value": 0.5
+                  },
+                  {
+                    "color": "orange",
+                    "value": 0.75
+                  },
+                  {
+                    "color": "red",
+                    "value": 0.9
+                  }
+                ]
+              },
+              "unit": "percentunit"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 10,
+            "w": 12,
+            "x": 0,
+            "y": 367
+          },
+          "id": 2201,
+          "options": {
+            "displayMode": "gradient",
+            "minVizWidth": 0,
+            "minVizHeight": 10,
+            "orientation": "horizontal",
+            "reduceOptions": {
+              "values": false,
+              "calcs": [
+                "lastNotNull"
+              ],
+              "fields": ""
+            },
+            "showUnfilled": true,
+            "text": {
+              "valueSize": 14
+            }
+          },
+          "pluginVersion": "10.0.0",
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "expr": "sort_desc(mariadb_info_schema_auto_increment_used_ratio{job=\"$job\", instance=\"$instance\"})",
+              "instant": true,
+              "legendFormat": "{{schema}}.{{table}}.{{column}}",
+              "refId": "A"
+            }
+          ],
+          "title": "AUTO_INCREMENT Range Used",
+          "type": "bargauge"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "description": "GOAL: See how fast a column uses up its type's range. A steady slope shows when it will reach 100%; predict_linear(mariadb_info_schema_auto_increment_used_ratio[7d], 30*86400) > 1 names the columns that run out within 30 days at the current rate. A column that leaves the 20 closest to the end has no line from then on. ACTIONS: A sudden jump usually means a bulk load or a statement that inserted an explicit large id; check before the counter is left there.",
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "axisCenteredZero": false,
+                "axisColorMode": "text",
+                "axisLabel": "",
+                "axisPlacement": "auto",
+                "barAlignment": 0,
+                "drawStyle": "line",
+                "fillOpacity": 10,
+                "gradientMode": "none",
+                "hideFrom": {
+                  "tooltip": false,
+                  "viz": false,
+                  "legend": false
+                },
+                "lineInterpolation": "linear",
+                "lineWidth": 2,
+                "pointSize": 5,
+                "scaleDistribution": {
+                  "type": "linear"
+                },
+                "showPoints": "never",
+                "spanNulls": false,
+                "stacking": {
+                  "group": "A",
+                  "mode": "none"
+                },
+                "thresholdsStyle": {
+                  "mode": "off"
+                }
+              },
+              "mappings": [],
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green",
+                    "value": null
+                  }
+                ]
+              },
+              "unit": "percentunit",
+              "min": 0,
+              "max": 1
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 10,
+            "w": 12,
+            "x": 12,
+            "y": 367
+          },
+          "id": 2202,
+          "options": {
+            "legend": {
+              "calcs": [
+                "max",
+                "min",
+                "lastNotNull"
+              ],
+              "displayMode": "table",
+              "placement": "right",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "none"
+            }
+          },
+          "pluginVersion": "9.5.0",
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "expr": "mariadb_info_schema_auto_increment_used_ratio{job=\"$job\", instance=\"$instance\"}",
+              "legendFormat": "{{schema}}.{{table}}.{{column}}",
+              "refId": "A"
+            }
+          ],
+          "title": "AUTO_INCREMENT Range Used Over Time",
+          "type": "timeseries"
+        }
+      ],
+      "title": "AUTO_INCREMENT Usage (requires --collector.auto_increment)",
+      "type": "row"
+    },
+    {
+      "collapsed": true,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 367
+      },
       "id": 200,
       "panels": [
         {
@@ -9669,7 +9857,7 @@
             "h": 8,
             "w": 8,
             "x": 0,
-            "y": 367
+            "y": 368
           },
           "id": 201,
           "options": {
@@ -9775,7 +9963,7 @@
             "h": 8,
             "w": 8,
             "x": 8,
-            "y": 367
+            "y": 368
           },
           "id": 202,
           "options": {
@@ -9885,7 +10073,7 @@
             "h": 8,
             "w": 8,
             "x": 16,
-            "y": 367
+            "y": 368
           },
           "id": 2004,
           "options": {
@@ -9971,7 +10159,7 @@
             "h": 8,
             "w": 12,
             "x": 0,
-            "y": 375
+            "y": 376
           },
           "id": 2003,
           "options": {
@@ -10067,7 +10255,7 @@
             "h": 12,
             "w": 12,
             "x": 12,
-            "y": 375
+            "y": 376
           },
           "id": 204,
           "options": {
@@ -10144,7 +10332,7 @@
             "h": 4,
             "w": 12,
             "x": 0,
-            "y": 383
+            "y": 384
           },
           "id": 1011,
           "options": {
@@ -10216,7 +10404,7 @@
             "h": 4,
             "w": 8,
             "x": 0,
-            "y": 387
+            "y": 388
           },
           "id": 203,
           "options": {
@@ -10276,7 +10464,7 @@
             "h": 4,
             "w": 8,
             "x": 8,
-            "y": 387
+            "y": 388
           },
           "id": 2001,
           "options": {
@@ -10335,7 +10523,7 @@
             "h": 4,
             "w": 8,
             "x": 16,
-            "y": 387
+            "y": 388
           },
           "id": 2002,
           "options": {

@@ -64,8 +64,9 @@ ENV MARIADB_EXPORTER_PORT="9306"
 # - The metrics endpoint is plain HTTP; the exporter has no option for serving HTTPS.
 #   Put a TLS-terminating proxy in front of it if the scrape must be encrypted.
 
-# Optional: leave databases out of the table metrics (--collector.schema) and the top
-# statement digests (--collector.statements); names are exact and case-sensitive
+# Optional: leave databases out of the table metrics (--collector.schema,
+# --collector.auto_increment) and the top statement digests (--collector.statements);
+# names are exact and case-sensitive
 # ENV MARIADB_EXPORTER_EXCLUDE_DATABASES="staging,scratch"
 
 # Optional: fixed value for the `server` label of mariadb_version_num

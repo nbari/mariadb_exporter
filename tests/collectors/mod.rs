@@ -1,3 +1,4 @@
+pub mod auto_increment;
 pub mod common;
 pub mod connection;
 pub mod default;

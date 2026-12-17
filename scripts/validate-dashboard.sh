@@ -57,6 +57,7 @@ EXPORTER_LOG="/tmp/validate_dashboard_exporter.log"
     --collector.query_response_time \
     --collector.statements \
     --collector.schema \
+    --collector.auto_increment \
     --collector.replication \
     --collector.locks \
     --collector.metadata \
@@ -122,6 +123,7 @@ echo "✓  Step 5: Validating dashboard metrics..."
 # in the code — the dashboard tests in `tests/dashboard_comprehensive.rs` check that — but
 # their presence in a live scrape depends on the server.
 cat > /tmp/validate_dashboard_optional.txt << 'EOF'
+mariadb_info_schema_auto_increment_used_ratio
 mariadb_metadata_lock_info_count
 mariadb_perf_schema_metadata_lock_count
 mariadb_perf_schema_table_lock_waits

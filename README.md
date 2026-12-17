@@ -127,6 +127,7 @@ Collectors are toggled with `--collector.<name>` or `--no-collector.<name>`.
 * `--collector.query_response_time` – Histogram from the `query_response_time` plugin: `le` buckets 0.1, 1.0 and 10.0 where the plugin has a boundary there (all three with the default `query_response_time_range_base = 10`), plus `+Inf`, `_count` and `_sum` (omitted while queries slower than the plugin's top bound report no time). The plugin counts a query that takes exactly a bound, to the microsecond, in the next bucket, so these buckets hold the queries faster than their bound. Skipped while `query_response_time_stats` is off globally; since MariaDB 11.5 a session can override it with `query_response_time_session_stats`, and counts from such sessions are then not published.
 * `--collector.statements` – Statement digest summaries/top latency from `performance_schema`.
 * `--collector.schema` – Table size, row estimates and allocated-but-unused space (`DATA_FREE`) for the largest 20 non-system tables.
+* `--collector.auto_increment` – How much of its type's range each `AUTO_INCREMENT` column has used, for the 20 columns closest to the end. At `1` the next insert into the table fails.
 * `--collector.replication` – Replica role/lag/thread status, relay log size/pos, binlog file count, and per-channel replication metrics for multi-source replicas.
 * `--collector.locks` – Metadata/table lock waits from `performance_schema`.
 * `--collector.metadata` – `metadata_lock_info` table counts.
@@ -159,6 +160,7 @@ mariadb_exporter \
   --collector.query_response_time \
   --collector.statements \
   --collector.schema \
+  --collector.auto_increment \
   --collector.replication \
   --collector.locks \
   --collector.metadata \
@@ -180,6 +182,7 @@ mariadb_exporter \
   --collector.query_response_time \
   --collector.statements \
   --collector.schema \
+  --collector.auto_increment \
   --collector.replication \
   --collector.locks \
   --collector.metadata \
@@ -203,6 +206,24 @@ mariadb_exporter \
     by rows an update made shorter; MEMORY reports the bytes of deleted rows. The tables
     (up to 20) are chosen by data + index size, so a large table that was emptied can
     leave the list while its file is still big.
+- `auto_increment` – Queries `information_schema` for every table's counter and columns
+  (can be slow on servers with many tables, like `schema`)
+  - `mariadb_info_schema_auto_increment_used_ratio{schema,table,column}` is
+    `(AUTO_INCREMENT - 1) / last value of the column's type`: `0` for a table nothing
+    was inserted into, `1` when no value is left. `TINYINT` to `BIGINT`, signed and
+    unsigned, are measured; the range counted is 1 to the last value, since the counter
+    does not hand out lower ones. The value is a double, so a `BIGINT` column reads `1`
+    a few thousand values before its end.
+  - Only the 20 columns with the highest ratio are published, and only tables the
+    exporter's account can see: `information_schema` lists nothing else.
+    `--exclude-databases` applies.
+  - Not measured: `SEQUENCE` objects (their position is not in `information_schema`;
+    it would take one statement per sequence, and what can be read runs ahead of the
+    values handed out by the sequence's cache), `FLOAT` and `DOUBLE` counters, MERGE
+    tables (the tables under them are measured) and tables the server cannot open.
+    A MyISAM or Aria table whose counter restarts per key prefix (the column is not
+    first in its key) reads `0` whatever it holds.
+  - Example alert: `mariadb_info_schema_auto_increment_used_ratio > 0.8`.
 - `locks`, `metadata` – Require `performance_schema` enabled
 - `userstat` – Requires `@@userstat=1` and `USER_STATISTICS` enabled
 - `system` – Reads the OS, not the database. Only enable it when the exporter runs on the same host as `MariaDB`; on managed services (RDS, SkySQL, …) it would describe the exporter's host instead
@@ -450,6 +471,7 @@ mariadb_exporter
 ├── bin
 ├── cli
 ├── collectors
+│   ├── auto_increment
 │   ├── config.rs
 │   ├── default
 │   ├── exporter

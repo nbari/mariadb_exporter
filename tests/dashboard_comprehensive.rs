@@ -201,6 +201,43 @@ fn dashboard_has_host_system_row() {
     }
 }
 
+/// Enabling `--collector.auto_increment` must show something: its row exists, ships
+/// collapsed like the other opt-in rows, and charts the metric the collector publishes.
+#[test]
+fn dashboard_has_auto_increment_row() {
+    let dashboard = load_dashboard();
+
+    let row = dashboard
+        .get("panels")
+        .and_then(Value::as_array)
+        .and_then(|panels| {
+            panels.iter().find(|panel| {
+                panel["type"] == "row"
+                    && panel
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .is_some_and(|title| title.contains("--collector.auto_increment"))
+            })
+        });
+    let Some(row) = row else {
+        panic!("Dashboard should have a row for --collector.auto_increment");
+    };
+    assert_eq!(
+        row.get("collapsed"),
+        Some(&Value::Bool(true)),
+        "the opt-in auto_increment row should ship collapsed"
+    );
+
+    let mut metrics = HashSet::new();
+    if let Some(children) = row.get("panels").and_then(Value::as_array) {
+        extract_metrics_from_panels(children, &mut metrics);
+    }
+    assert!(
+        metrics.contains("mariadb_info_schema_auto_increment_used_ratio"),
+        "the auto_increment row should chart the used ratio: {metrics:?}"
+    );
+}
+
 #[test]
 fn dashboard_is_tagged_with_the_crate_version() {
     let dashboard = load_dashboard();

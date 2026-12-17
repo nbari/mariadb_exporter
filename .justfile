@@ -123,7 +123,7 @@ image:
 
 # Watch for changes and run. `just watch telemetry` rebuilds with OTLP enabled.
 watch features="":
-  cargo watch -x "run --features '{{features}}' -- --collector.default --collector.exporter --collector.tls --collector.query_response_time --collector.statements --collector.schema --collector.replication --collector.locks --collector.metadata --collector.userstat --collector.innodb --collector.system -v"
+  cargo watch -x "run --features '{{features}}' -- --collector.default --collector.exporter --collector.tls --collector.query_response_time --collector.statements --collector.schema --collector.auto_increment --collector.replication --collector.locks --collector.metadata --collector.userstat --collector.innodb --collector.system -v"
 
 # Bring up the on-demand devcontainer observability stack (Prometheus + Grafana).
 # Defined behind the "observability" profile in .devcontainer/compose.yaml so a plain

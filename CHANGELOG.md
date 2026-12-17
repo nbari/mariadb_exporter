@@ -25,6 +25,12 @@ and release history through 0.12.0.
   tablespace, not free space inside pages. A table for which the server reports `NULL`
   gets no series.
 
+- `--collector.auto_increment` (opt-in): `mariadb_info_schema_auto_increment_used_ratio`
+  says how much of its type's range an `AUTO_INCREMENT` column has used, for the 20
+  columns closest to the end. At `1` the next insert into the table fails, and until now
+  nothing warned of that. `--exclude-databases` applies; `SEQUENCE` objects are not
+  measured. The dashboard has a row for it.
+
 ### Fixed
 
 - The documented exporter user can read the replica status again. The README, the setup

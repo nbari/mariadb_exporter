@@ -163,6 +163,7 @@ register_collectors! {
     query_response_time => QueryResponseTimeCollector,
     statements => StatementsCollector,
     schema => SchemaCollector,
+    auto_increment => AutoIncrementCollector,
     replication => ReplicationCollector,
     locks => LocksCollector,
     metadata => MetadataCollector,

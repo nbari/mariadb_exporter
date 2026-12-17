@@ -1,5 +1,5 @@
-//! `--exclude-databases` keeps the named schemas out of the schema and statements
-//! collectors, matching names exactly and case-sensitively.
+//! `--exclude-databases` keeps the named schemas out of the schema, auto-increment and
+//! statements collectors, matching names exactly and case-sensitively.
 //!
 //! The exclusion list is process-wide and can be set only once, so this is its own test
 //! binary. The schema half creates and drops throwaway schemas on the test server; the
@@ -10,8 +10,8 @@ mod common;
 
 use anyhow::Result;
 use mariadb_exporter::collectors::{
-    Collector, schema::SchemaCollector, statements::StatementsCollector,
-    util::set_excluded_databases,
+    Collector, auto_increment::AutoIncrementCollector, schema::SchemaCollector,
+    statements::StatementsCollector, util::set_excluded_databases,
 };
 use prometheus::Registry;
 use sqlx::MySqlPool;
@@ -25,7 +25,9 @@ async fn create_schemas(pool: &MySqlPool, schemas: &[&str]) -> Result<()> {
     for schema in schemas {
         sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
             "CREATE DATABASE IF NOT EXISTS `{schema}`;
-             CREATE TABLE IF NOT EXISTS `{schema}`.probe (id INT PRIMARY KEY);"
+             CREATE TABLE IF NOT EXISTS `{schema}`.probe (id INT PRIMARY KEY);
+             CREATE TABLE IF NOT EXISTS `{schema}`.counted
+                 (id TINYINT UNSIGNED AUTO_INCREMENT PRIMARY KEY) AUTO_INCREMENT=255;"
         )))
         .execute(pool)
         .await?;
@@ -102,8 +104,36 @@ async fn check_tables(pool: &MySqlPool, case_sensitive: bool) -> Result<()> {
     Ok(())
 }
 
+/// `counted` has one value left, so it ranks among the 20 columns the collector publishes
+/// unless the server holds 20 that are closer to their end still.
+///
+/// Reports through `Result`, not a panic, so that the caller still drops the schemas.
+async fn check_auto_increment(pool: &MySqlPool, case_sensitive: bool) -> Result<()> {
+    let collector = AutoIncrementCollector::new();
+    let registry = Registry::new();
+    collector.register_metrics(&registry)?;
+    collector.collect(pool).await?;
+    let columns = schema_labels(&registry, "mariadb_info_schema_auto_increment_used_ratio");
+
+    anyhow::ensure!(
+        !columns.iter().any(|s| s == EXCLUDED),
+        "an excluded schema was published: {columns:?}"
+    );
+    if columns.len() < 20 {
+        anyhow::ensure!(
+            columns.iter().any(|s| s == KEPT),
+            "{KEPT} missing: {columns:?}"
+        );
+        anyhow::ensure!(
+            !case_sensitive || columns.iter().any(|s| s == KEPT_CASE),
+            "{KEPT_CASE} differs only in case and must be kept: {columns:?}"
+        );
+    }
+    Ok(())
+}
+
 #[tokio::test]
-async fn excluded_databases_are_left_out_of_table_sizes() -> Result<()> {
+async fn excluded_databases_are_left_out_of_table_metrics() -> Result<()> {
     set_excluded_databases(vec![EXCLUDED.to_string()]);
 
     let pool = common::create_test_pool().await?;
@@ -120,6 +150,7 @@ async fn excluded_databases_are_left_out_of_table_sizes() -> Result<()> {
 
     create_schemas(&pool, schemas).await?;
     let checked = check_tables(&pool, case_sensitive).await;
+    let checked = checked.and(check_auto_increment(&pool, case_sensitive).await);
     drop_schemas(&pool, schemas).await?;
     pool.close().await;
     checked

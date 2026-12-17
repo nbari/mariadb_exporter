@@ -64,6 +64,12 @@ cargo test --test collectors_tests metadata
 cargo test --test collectors_tests schema
 ```
 
+**Auto-increment collector**
+
+```bash
+cargo test --test collectors_tests auto_increment
+```
+
 ### Run tests for a specific sub-collector
 
 ```bash
