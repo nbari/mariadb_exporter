@@ -2,9 +2,12 @@
 //!
 //! This is its own test binary — hence its own process — so mutating the environment here
 //! cannot race tests in other binaries. Everything that mutates it stays inside a single
-//! `#[test]` so the process can still only race itself; the other tests set variables only
-//! for a child process, or read none.
+//! `#[test]` so the process can still only race itself. The other tests set variables only
+//! for a child process, or build the CLI, which reads the environment (clap looks every
+//! `env` binding up when the argument is defined) through `std::env`, as `temp_env` writes
+//! it, and assert on names only, never on a value another test may be changing.
 use mariadb_exporter::cli::commands;
+use mariadb_exporter::collectors::default::version::{SERVER_LABEL_ENV, server_label_from_env};
 use mariadb_exporter::collectors::system::ProcessMemorySource;
 
 /// `--scrape.timeout-ms` and `--system.process-memory` must honor
@@ -63,6 +66,19 @@ fn cli_reads_scrape_timeout_and_process_memory_from_the_environment() {
         },
     );
 
+    // The one variable read outside the CLI. The container-file test below trusts
+    // `SERVER_LABEL_ENV` to be a name the exporter reads; this is where that is shown.
+    temp_env::with_vars([(SERVER_LABEL_ENV, Some("production-db-01"))], || {
+        assert_eq!(
+            server_label_from_env().as_deref(),
+            Some("production-db-01"),
+            "{SERVER_LABEL_ENV} must set the server label"
+        );
+    });
+    temp_env::with_vars([(SERVER_LABEL_ENV, None::<&str>)], || {
+        assert_eq!(server_label_from_env(), None);
+    });
+
     // An unknown memory source must be rejected, not silently treated as rss.
     temp_env::with_vars(
         [
@@ -116,31 +132,25 @@ fn help_does_not_print_the_dsn_from_the_environment() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `MARIADB_EXPORTER_*` names in `text`, in order of appearance.
-fn exporter_variables(text: &str) -> Vec<String> {
-    const PREFIX: &str = "MARIADB_EXPORTER_";
-    text.match_indices(PREFIX)
-        .map(|(start, _)| {
-            text.get(start..)
-                .unwrap_or_default()
-                .chars()
-                .take_while(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == '_')
-                .collect()
-        })
-        .collect()
+/// The identifiers in `text`: maximal runs of ASCII letters, digits and `_`.
+fn identifiers(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .filter(|token| !token.is_empty())
 }
 
-/// Every `.rs` file below `dir`, as text.
-fn rust_sources(dir: &std::path::Path, out: &mut Vec<String>) -> std::io::Result<()> {
-    for entry in std::fs::read_dir(dir)? {
-        let path = entry?.path();
-        if path.is_dir() {
-            rust_sources(&path, out)?;
-        } else if path.extension().is_some_and(|ext| ext == "rs") {
-            out.push(std::fs::read_to_string(&path)?);
-        }
+/// The variable a Containerfile line assigns with `ENV`, also when the line is commented
+/// out: such a line is a suggestion to the person who edits the file.
+fn env_assignment(line: &str) -> Option<&str> {
+    let instruction = line.trim_start().trim_start_matches('#').trim_start();
+    let rest = instruction.strip_prefix("ENV")?;
+    if !rest.starts_with([' ', '\t']) {
+        return None;
     }
-    Ok(())
+    let name = identifiers(rest.split(['=', ' ', '\t']).find(|part| !part.is_empty())?).next()?;
+    // Prose such as "ENV lines below" is not an assignment.
+    name.chars()
+        .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+        .then_some(name)
 }
 
 /// The container files may only suggest variables the exporter reads. The `Containerfile`
@@ -148,45 +158,75 @@ fn rust_sources(dir: &std::path::Path, out: &mut Vec<String>) -> std::io::Result
 /// so setting them left a plaintext listener and no warning.
 #[test]
 fn container_files_only_name_variables_the_exporter_reads() -> anyhow::Result<()> {
+    /// Set by a container file for something other than the exporter.
+    const NOT_FOR_THE_EXPORTER: [&str; 1] = ["PATH"];
+
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
 
-    // What the binary reads: the CLI's `env` bindings, plus variables read directly at
-    // run time (`env::var("MARIADB_EXPORTER_…")`, not the compile-time `env!`).
+    // What the binary reads: the CLI's `env` bindings, and the one variable it reads
+    // directly (shown to work in the test above).
     let mut read: Vec<String> = commands::new()
         .get_arguments()
         .filter_map(|arg| arg.get_env())
         .map(|name| name.to_string_lossy().into_owned())
         .collect();
-    let mut sources = Vec::new();
-    rust_sources(&root.join("src"), &mut sources)?;
-    for source in &sources {
-        for (start, call) in source.match_indices("env::var(\"") {
-            let argument = source.get(start + call.len()..).unwrap_or_default();
-            read.extend(
-                exporter_variables(argument)
-                    .into_iter()
-                    .take(1)
-                    .filter(|name| argument.starts_with(name.as_str())),
+    read.push(SERVER_LABEL_ENV.to_string());
+    assert!(
+        read.iter().any(|name| name == "MARIADB_EXPORTER_DSN"),
+        "the CLI's env bindings should be found: {read:?}"
+    );
+
+    for file in [
+        "Containerfile",
+        "Containerfile.mariadb",
+        ".github/container/Dockerfile",
+    ] {
+        let text = std::fs::read_to_string(root.join(file))?;
+
+        // Anywhere in the file, comments included: a name that carries the exporter's
+        // prefix, also inside a longer identifier, must be one it reads.
+        for name in identifiers(&text).filter(|token| token.contains("MARIADB_EXPORTER_")) {
+            assert!(
+                read.iter().any(|known| known == name),
+                "{file} names {name}, which the exporter does not read"
             );
         }
-    }
-    for expected in ["MARIADB_EXPORTER_DSN", "MARIADB_EXPORTER_SERVER_LABEL"] {
-        assert!(
-            read.iter().any(|name| name == expected),
-            "{expected} should be found among the variables the exporter reads: {read:?}"
-        );
-    }
 
-    for file in ["Containerfile", ".github/container/Dockerfile"] {
-        let text = std::fs::read_to_string(root.join(file))?;
-        let named = exporter_variables(&text);
-        assert!(!named.is_empty(), "{file} should name at least the port");
-        for name in named {
+        // Every variable an ENV line sets or suggests, whatever its name.
+        for name in text.lines().filter_map(env_assignment) {
             assert!(
-                read.contains(&name),
-                "{file} names {name}, which the exporter does not read"
+                read.iter().any(|known| known == name) || NOT_FOR_THE_EXPORTER.contains(&name),
+                "{file} sets {name}, which the exporter does not read"
             );
         }
     }
     Ok(())
+}
+
+#[test]
+fn env_assignments_are_recognized_in_active_and_commented_lines() {
+    assert_eq!(
+        env_assignment("ENV MARIADB_EXPORTER_PORT=\"9306\""),
+        Some("MARIADB_EXPORTER_PORT")
+    );
+    assert_eq!(
+        env_assignment("# ENV DATA_SOURCE_NAME=\"x\""),
+        Some("DATA_SOURCE_NAME")
+    );
+    assert_eq!(env_assignment("  #ENV LEGACY value"), Some("LEGACY"));
+    assert_eq!(
+        env_assignment("ENV PATH=\"/root/.cargo/bin:${PATH}\""),
+        Some("PATH")
+    );
+    assert_eq!(env_assignment("# ENV lines below are optional"), None);
+    assert_eq!(env_assignment("ENVIRONMENT=prod"), None);
+    assert_eq!(env_assignment("RUN echo ENV X=1"), None);
+
+    let names: Vec<&str> = identifiers("# MARIADB_EXPORTER_PORTx, LEGACY_MARIADB_EXPORTER_PORT.")
+        .filter(|token| token.contains("MARIADB_EXPORTER_"))
+        .collect();
+    assert_eq!(
+        names,
+        ["MARIADB_EXPORTER_PORTx", "LEGACY_MARIADB_EXPORTER_PORT"]
+    );
 }

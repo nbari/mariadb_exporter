@@ -11,6 +11,18 @@ use sysinfo::{MemoryRefreshKind, System};
 use tracing::{debug, info_span, instrument, warn};
 use tracing_futures::Instrument as _;
 
+/// Environment variable that fixes the `server` label of `mariadb_version_num`.
+///
+/// The exporter reads it directly, not through the CLI. `tests/cli_env.rs` uses this name
+/// to check that deployment files only suggest variables the exporter reads.
+pub const SERVER_LABEL_ENV: &str = "MARIADB_EXPORTER_SERVER_LABEL";
+
+/// The `server` label set through [`SERVER_LABEL_ENV`], if any.
+#[must_use]
+pub fn server_label_from_env() -> Option<String> {
+    std::env::var(SERVER_LABEL_ENV).ok()
+}
+
 /// Handles `MariaDB` version metrics
 #[derive(Clone)]
 pub struct VersionCollector {
@@ -101,7 +113,7 @@ impl VersionCollector {
 
     #[instrument(skip(self, pool), level = "info", err, fields(db.system = "mysql", otel.kind = "client"))]
     async fn get_server_info(&self, pool: &MySqlPool) -> Result<String> {
-        if let Ok(server_label) = std::env::var("MARIADB_EXPORTER_SERVER_LABEL") {
+        if let Some(server_label) = server_label_from_env() {
             return Ok(server_label);
         }
 

@@ -54,7 +54,8 @@ COPY --from=builder --chmod=755 /build/output/mariadb_exporter /usr/local/bin/ma
 # Note: Override MARIADB_EXPORTER_DSN to point to your actual MariaDB instance
 ENV MARIADB_EXPORTER_PORT="9306"
 
-# Optional: bind address (default: [::], which accepts IPv6 and IPv4)
+# Optional: bind address. The default is [::], which also accepts IPv4 where the host
+# maps IPv4 onto IPv6 sockets (the usual setting), or 0.0.0.0 if [::] cannot be bound.
 # ENV MARIADB_EXPORTER_LISTEN="0.0.0.0"
 
 # TLS:
@@ -63,8 +64,9 @@ ENV MARIADB_EXPORTER_PORT="9306"
 # - The metrics endpoint is plain HTTP; the exporter has no option for serving HTTPS.
 #   Put a TLS-terminating proxy in front of it if the scrape must be encrypted.
 
-# Optional: Exclude specific databases from monitoring
-# ENV MARIADB_EXPORTER_EXCLUDE_DATABASES="information_schema,performance_schema,mysql"
+# Optional: leave databases out of the table metrics (--collector.schema) and the top
+# statement digests (--collector.statements); names are exact and case-sensitive
+# ENV MARIADB_EXPORTER_EXCLUDE_DATABASES="staging,scratch"
 
 # Optional: fixed value for the `server` label of mariadb_version_num
 # (default: host:port:database as the server reports them)
