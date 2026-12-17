@@ -242,6 +242,10 @@ pub struct CollectorRegistry {
     /// scrape task — see [`run_gated_scrape`].
     scrape_gate: Arc<Semaphore>,
     scrape_timeout: Duration,
+    /// Held while a scrape collects, which is when the pool opens sessions. Whoever
+    /// needs a session of the account besides the pool's takes it for that time; see
+    /// [`CollectorRegistry::session_lock`].
+    sessions: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl CollectorRegistry {
@@ -324,6 +328,7 @@ impl CollectorRegistry {
             mariadb_up_gauge,
             scraper: scraper_opt,
             scrape_gate: Arc::new(Semaphore::new(1)),
+            sessions: Arc::new(tokio::sync::Mutex::new(())),
             scrape_timeout: config.scrape_timeout,
         }
     }
@@ -350,6 +355,19 @@ impl CollectorRegistry {
         .await
     }
 
+    /// The lock a scrape holds while it collects.
+    ///
+    /// The pool has three sessions and the documented account may have three. A
+    /// connection outside the pool (the one that tries renewed TLS files) is a fourth: if
+    /// it is opened while a scrape is opening the pool's sessions, the server refuses
+    /// whichever comes last, and that can be a collector's. Opened under this lock it
+    /// meets only sessions that are already there: either it fits, or it is the one that
+    /// is refused. A scrape that arrives meanwhile waits for it.
+    #[must_use]
+    pub fn session_lock(&self) -> Arc<tokio::sync::Mutex<()>> {
+        Arc::clone(&self.sessions)
+    }
+
     /// Collect from all enabled collectors.
     ///
     /// # Errors
@@ -357,6 +375,10 @@ impl CollectorRegistry {
     /// Returns an error if metric collection or encoding fails
     #[instrument(skip(self, pool), level = "info", err, fields(otel.kind = "internal"))]
     async fn collect_all_inner(&self, pool: &sqlx::MySqlPool) -> anyhow::Result<String> {
+        // Not while a session outside the pool is open; see `session_lock`. The wait is
+        // part of the scrape and of its timeout.
+        let _sessions = self.sessions.lock().await;
+
         // Increment scrape counter if scraper is available
         if let Some(ref scraper) = self.scraper {
             scraper.increment_scrapes();
@@ -641,6 +663,36 @@ mod tests {
         assert_eq!(names.len(), 2);
         assert!(names.contains(&"default"));
         assert!(names.contains(&"exporter"));
+    }
+
+    /// A scrape does not open sessions while a connection outside the pool is open.
+    #[tokio::test]
+    async fn a_scrape_waits_while_the_session_lock_is_held() {
+        let config = CollectorConfig::new().with_enabled(&["exporter".to_string()]);
+        let registry = CollectorRegistry::new(&config);
+        let pool = MySqlPoolOptions::new()
+            .acquire_timeout(Duration::from_millis(100))
+            .connect_lazy("mysql://invalid:invalid@127.0.0.1:1/invalid")
+            .unwrap();
+
+        let sessions = registry.session_lock();
+        let held = sessions.lock().await;
+        let scraping = registry.clone();
+        let mut scrape = tokio::spawn(async move { scraping.collect_all(&pool).await });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), &mut scrape)
+                .await
+                .is_err(),
+            "the scrape went ahead while the lock was held"
+        );
+
+        drop(held);
+        let output = tokio::time::timeout(Duration::from_secs(10), scrape)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(output.contains("mariadb_up 0"), "{output}");
     }
 
     #[tokio::test]

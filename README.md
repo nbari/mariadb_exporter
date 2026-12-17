@@ -121,10 +121,17 @@ connections use them; sessions that are open are left alone.
   tries again.
 - For a change of the authority, put both authorities into the `ssl-ca` file before the
   server changes its certificate, as with any client.
-- The connection that tries the new files is one more than the three of the pool. An
-  account at its `MAX_USER_CONNECTIONS` is refused it (error 1226 or 1203), but only
-  after the server has accepted the certificates, so that refusal counts as success.
-- A TLS parameter that names a directory, a FIFO or a device is refused at startup.
+- The connection that tries the new files is one more than the three of the pool. It is
+  opened while no scrape runs, so it does not take a session from a collector; a scrape
+  that arrives meanwhile waits for it, normally for the milliseconds of a handshake and
+  at most six seconds when the server does not answer. An account at its
+  `MAX_USER_CONNECTIONS` is refused that connection (error 1226 or 1203). MariaDB sends
+  that refusal only after it has accepted the client certificate and the password, so
+  it counts as success. This was measured against MariaDB itself, not through a proxy
+  that has connection limits of its own.
+- A TLS parameter that names a directory, a FIFO or a device when the exporter starts
+  is refused. Afterwards such a file, or one larger than 4 MiB, is not read and the
+  previous files stay in use.
 - With `ssl-mode=PREFERRED` and a server without TLS the files are never used, and the
   log says once that they are not verified.
 - The contents of a certificate or key are never logged or put into a response; an error

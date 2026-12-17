@@ -89,14 +89,15 @@ pub async fn new(
 
     let _ = set_base_connect_options_from_dsn(&dsn);
 
-    // After the base options are set: the task replaces them, and the pool's, when the
-    // TLS files are renewed. It stops when this function returns.
-    let _tls_files = tls_files::watch(&dsn, pool.clone());
-
     let mut collectors: Vec<String> = config.enabled_collectors.iter().cloned().collect();
     collectors.sort();
 
     let registry = CollectorRegistry::new(&config);
+
+    // After the base options are set: the task replaces them, and the pool's, when the
+    // TLS files are renewed. It opens its connection while no scrape runs, and stops when
+    // this function returns.
+    let _tls_files = tls_files::watch(&dsn, pool.clone(), registry.session_lock());
 
     let app = build_router(pool.clone(), registry);
 

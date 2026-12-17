@@ -88,8 +88,10 @@ and release history through 0.12.0.
   verifying against the old authority and presenting the old certificate, and reported
   `mariadb_up 0` until it was restarted. It now compares the files every ten seconds
   and puts changed ones into use once a connection has been opened with them; files
-  that do not work leave the previous ones in use and are reported at `ERROR`. A TLS
-  parameter that names a directory, a FIFO or a device is refused at startup, and an
+  that do not work leave the previous ones in use and are reported at `ERROR`. That
+  connection is opened while no scrape runs, so it cannot take the third session of the
+  account from a collector. A TLS parameter that names a directory, a FIFO or a device
+  when the exporter starts is refused, such a file is never read afterwards, and an
   error that would quote a certificate or key is replaced in the log and in the
   `# Error collecting metrics` comments.
 

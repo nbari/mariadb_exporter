@@ -22,7 +22,10 @@
 //! - The verifying connection is one more than the pool's three, and the documented
 //!   account may have exactly three (`MAX_USER_CONNECTIONS 3`). A server that refuses it
 //!   for that limit alone has verified the files all the same; see
-//!   [`refused_for_the_limit_only`].
+//!   [`refused_for_the_limit_only`]. And it is opened while no scrape runs, so that it
+//!   cannot take the session a collector is about to open; see
+//!   `CollectorRegistry::session_lock`. A scrape that arrives meanwhile waits, for the
+//!   milliseconds a handshake takes and at most [`VERIFY_TIMEOUT`] and [`GOODBYE_TIMEOUT`].
 //! - The task, not the request handlers, reads the files, in a thread of its own: a
 //!   mount that stalls delays the check, and neither a scrape, a health probe nor the
 //!   shutdown of the process.
@@ -41,10 +44,11 @@ use std::{
     hash::{DefaultHasher, Hash, Hasher},
     path::{Path, PathBuf},
     str::FromStr,
+    sync::Arc,
     time::Duration,
 };
 use tokio::{
-    sync::oneshot,
+    sync::{Mutex, oneshot},
     task::JoinHandle,
     time::{MissedTickBehavior, interval, timeout},
 };
@@ -63,8 +67,16 @@ const READ_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long startup waits for the file system to say what the TLS parameters name.
 const PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(1);
 
-/// How long the verifying connection may take to open, and then to close.
+/// How long the verifying connection may take to open.
 const VERIFY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long the verifying connection may take to say goodbye. After that its socket is
+/// closed without one.
+const GOODBYE_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// The most a TLS file may hold. A bundle of every public authority is a few hundred
+/// kilobytes; a file beyond this is not one, and is not read into memory.
+const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
 /// `ER_TOO_MANY_USER_CONNECTIONS`: the account has `max_user_connections` sessions.
 const ER_TOO_MANY_USER_CONNECTIONS: u16 = 1203;
@@ -121,6 +133,10 @@ impl Drop for Watch {
 /// file that does not exist is accepted; it may still arrive. The check runs in a
 /// thread of its own and is skipped when the file system does not answer in time.
 ///
+/// It catches a parameter that is wrong, once: what the path names a moment later, when
+/// `SQLx` reads it for the first connection, is not checked again. From the first
+/// verified check on, `SQLx` reads no path at all.
+///
 /// # Errors
 ///
 /// Returns an error that names the parameter if it is a directory, a FIFO, a socket
@@ -158,12 +174,15 @@ pub async fn preflight(dsn: &SecretString) -> Result<()> {
 /// reads with its `ssl-mode`. Call it after the base connect options are set, because
 /// the task replaces them. The first check runs at once; until it has installed
 /// options, `SQLx` reads the files itself, as it does without this task.
-pub fn watch(dsn: &SecretString, pool: MySqlPool) -> Option<Watch> {
+///
+/// `sessions` is the lock a scrape holds while it collects
+/// (`CollectorRegistry::session_lock`): the verifying connection is opened under it.
+pub fn watch(dsn: &SecretString, pool: MySqlPool, sessions: Arc<Mutex<()>>) -> Option<Watch> {
     let files = watched(dsn);
     if files.is_empty() {
         return None;
     }
-    let mut watcher = Watcher::new(dsn.clone(), files);
+    let mut watcher = Watcher::new(dsn.clone(), files, sessions);
     Some(Watch(tokio::spawn(async move {
         let mut ticks = interval(CHECK_INTERVAL);
         ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -229,16 +248,23 @@ struct Watcher {
     reading: Option<oneshot::Receiver<Contents>>,
     /// Why the last check kept the options, so that the same reason is logged once.
     problem: Option<String>,
+    /// Held by a scrape while it collects, and by the verifying connection.
+    sessions: Arc<Mutex<()>>,
 }
 
 impl Watcher {
-    const fn new(dsn: SecretString, files: Vec<(TlsFile, PathBuf)>) -> Self {
+    const fn new(
+        dsn: SecretString,
+        files: Vec<(TlsFile, PathBuf)>,
+        sessions: Arc<Mutex<()>>,
+    ) -> Self {
         Self {
             dsn,
             files,
             installed: None,
             reading: None,
             problem: None,
+            sessions,
         }
     }
 
@@ -251,7 +277,9 @@ impl Watcher {
 
     async fn check_tls_files(&mut self, pool: &MySqlPool) {
         let first = self.installed.is_none();
-        match self.renewal_step(opens_a_connection).await {
+        let sessions = Arc::clone(&self.sessions);
+        let verify = |options| while_no_scrape_runs(sessions, opens_a_connection(options));
+        match self.renewal_step(verify).await {
             Step::Unchanged => self.problem = None,
             Step::Renewed(options) => {
                 // One value for both, so the pool and the per-database connections share
@@ -370,20 +398,62 @@ fn start_reading(files: Vec<(TlsFile, PathBuf)>) -> Result<oneshot::Receiver<Con
 fn read_all(files: &[(TlsFile, PathBuf)]) -> Contents {
     files
         .iter()
-        .map(|(file, path)| {
-            let unreadable = |error: std::io::Error| {
-                format!("cannot read the {} file: {error}", file.parameter())
-            };
-            // A FIFO or a device would block the read, or never end it.
-            if !std::fs::metadata(path).map_err(unreadable)?.is_file() {
-                return Err(format!(
-                    "the {} file is not a regular file",
-                    file.parameter()
-                ));
-            }
-            std::fs::read(path).map_err(unreadable)
-        })
+        .map(|(file, path)| read_regular_file(*file, path))
         .collect()
+}
+
+/// The contents of `path`, if it is a regular file of a plausible size.
+///
+/// The file is opened first and then asked what it is, so that the answer is about what
+/// is read and not about what the path named a moment before. It is opened without
+/// waiting: opening a FIFO otherwise blocks until somebody writes to it. A FIFO or a
+/// device would block the read, or never end it, and is not read at all.
+fn read_regular_file(file: TlsFile, path: &Path) -> Result<Vec<u8>, String> {
+    let unreadable =
+        |error: std::io::Error| format!("cannot read the {} file: {error}", file.parameter());
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
+    let opened = options.open(path).map_err(unreadable)?;
+    let metadata = opened.metadata().map_err(unreadable)?;
+    if !metadata.is_file() {
+        return Err(format!(
+            "the {} file is not a regular file",
+            file.parameter()
+        ));
+    }
+    let too_large = || {
+        format!(
+            "the {} file is larger than {MAX_FILE_BYTES} bytes",
+            file.parameter()
+        )
+    };
+    if metadata.len() > MAX_FILE_BYTES {
+        return Err(too_large());
+    }
+    // One byte more than allowed, to notice a file that grew since it was asked.
+    let mut contents = Vec::new();
+    std::io::Read::read_to_end(
+        &mut std::io::Read::take(opened, MAX_FILE_BYTES + 1),
+        &mut contents,
+    )
+    .map_err(unreadable)?;
+    if contents.len() as u64 > MAX_FILE_BYTES {
+        return Err(too_large());
+    }
+    Ok(contents)
+}
+
+/// Runs `verify`, which opens a connection outside the pool, while no scrape collects.
+///
+/// A scrape is when the pool opens its sessions. With the lock held, the connection
+/// meets only the sessions that are there already: it fits beside them, or the server
+/// refuses it and not a collector's. `/health` takes a session of the pool without this
+/// lock; it needs one, which is there unless the pool is empty.
+async fn while_no_scrape_runs<F: Future>(sessions: Arc<Mutex<()>>, verify: F) -> F::Output {
+    let _sessions = sessions.lock().await;
+    verify.await
 }
 
 /// Opens one connection that uses TLS and closes it again.
@@ -393,8 +463,10 @@ async fn opens_a_connection(options: MySqlConnectOptions) -> Result<()> {
         Err(_) => Err(anyhow!("connecting took longer than {VERIFY_TIMEOUT:?}")),
         Ok(Ok(connection)) => {
             // The handshake is what was asked; a close that fails says nothing about the
-            // files.
-            let _ = timeout(VERIFY_TIMEOUT, connection.close()).await;
+            // files. Once the server has the goodbye the session no longer counts for
+            // the account: of 400 connections opened right after the one before had said
+            // goodbye, to an account that may have one, none was refused (11.8).
+            let _ = timeout(GOODBYE_TIMEOUT, connection.close()).await;
             Ok(())
         }
         Ok(Err(error)) if refused_for_the_limit_only(mysql_error_number(&error)) => {
@@ -421,6 +493,12 @@ async fn opens_a_connection(options: MySqlConnectOptions) -> Result<()> {
 /// after the handshake request has been through the handshake, with the CA file
 /// verifying the server where the mode asks for it. `Too many connections` (1040) is not
 /// such an answer: the server sends it in place of its greeting, before any TLS.
+///
+/// This was measured against `MariaDB` itself. A proxy in front of it that answers with
+/// one of these numbers for a limit of its own does so after the same handshake, which
+/// is where the CA and the form of the certificate and key are checked; whether it has
+/// looked at the client's certificate by then is the proxy's matter, as it is for a
+/// connection the proxy accepts.
 fn refused_for_the_limit_only(number: Option<u16>) -> bool {
     matches!(
         number,
@@ -609,7 +687,7 @@ mod tests {
             key.display()
         );
         let files = tls_files(&dsn);
-        Watcher::new(SecretString::from(dsn), files)
+        Watcher::new(SecretString::from(dsn), files, Arc::new(Mutex::new(())))
     }
 
     /// One check whose verifying connection succeeds or fails as told; `verified`
@@ -765,6 +843,79 @@ mod tests {
         };
         assert_eq!(reason, "the ssl-key file is not a regular file");
         assert_eq!(verified.load(Ordering::Relaxed), 1);
+        Ok(())
+    }
+
+    /// What a FIFO or an oversized file would do to the reading thread: block it until
+    /// somebody writes, or fill the memory. Neither is read.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_fifo_or_an_oversized_file_is_not_read() -> Result<()> {
+        let dir = TempDir::new()?;
+        let (ca, cert, key) = dir.files()?;
+        let mut watcher = watcher(&ca, &cert, &key);
+        let verified = AtomicUsize::new(0);
+        assert!(matches!(
+            step(&mut watcher, true, &verified).await,
+            Step::Renewed(_)
+        ));
+
+        // Nobody writes to this one: opening it the plain way would wait for that.
+        std::fs::remove_file(&key)?;
+        let fifo = std::ffi::CString::new(key.display().to_string())?;
+        // SAFETY: `fifo` is a NUL-terminated path that lives through the call.
+        #[allow(unsafe_code)]
+        let made = unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) };
+        anyhow::ensure!(made == 0, "mkfifo failed");
+        let Step::Kept(reason) = step(&mut watcher, true, &verified).await else {
+            anyhow::bail!("a FIFO is not a key");
+        };
+        assert_eq!(reason, "the ssl-key file is not a regular file");
+
+        std::fs::remove_file(&key)?;
+        std::fs::write(&key, "key-one")?;
+        let oversized = std::fs::File::create(&ca)?;
+        oversized.set_len(MAX_FILE_BYTES + 1)?;
+        let Step::Kept(reason) = step(&mut watcher, true, &verified).await else {
+            anyhow::bail!("a file of that size is not a CA bundle");
+        };
+        assert_eq!(
+            reason,
+            format!("the ssl-ca file is larger than {MAX_FILE_BYTES} bytes")
+        );
+        assert_eq!(verified.load(Ordering::Relaxed), 1);
+
+        // As large as allowed is read.
+        oversized.set_len(MAX_FILE_BYTES)?;
+        assert!(matches!(
+            step(&mut watcher, true, &verified).await,
+            Step::Renewed(_)
+        ));
+        Ok(())
+    }
+
+    /// The verifying connection is not opened while a scrape opens the pool's sessions.
+    #[tokio::test]
+    async fn the_verifying_connection_waits_for_a_scrape_to_end() -> Result<()> {
+        let sessions = Arc::new(Mutex::new(()));
+        let opened = Arc::new(AtomicUsize::new(0));
+        let scrape = sessions.clone().lock_owned().await;
+
+        let counting = Arc::clone(&opened);
+        let mut verifying = tokio::spawn(while_no_scrape_runs(Arc::clone(&sessions), async move {
+            counting.fetch_add(1, Ordering::Relaxed);
+        }));
+        assert!(
+            timeout(Duration::from_millis(200), &mut verifying)
+                .await
+                .is_err(),
+            "the connection was opened during the scrape"
+        );
+        assert_eq!(opened.load(Ordering::Relaxed), 0);
+
+        drop(scrape);
+        timeout(Duration::from_secs(5), verifying).await??;
+        assert_eq!(opened.load(Ordering::Relaxed), 1);
         Ok(())
     }
 
