@@ -609,10 +609,10 @@ struct GivenUp {
     used_afterwards: Vec<u64>,
 }
 
-/// The sessions three concurrent queries get from `pool`, once all three succeed. Not
-/// necessarily at the first attempt: the pool still has to read the answers of the
-/// statements that were given up, and where it replaces a session, the server has to
-/// have let go of the old one before it admits the new one.
+/// The sessions three concurrent queries get from `pool`. The pool may still be reading
+/// the answers of the statements that were given up, so a query that found no free
+/// connection in time is tried again. Any other error ends the test: a session refused
+/// with error 1226 is what these tests are about.
 async fn sessions_once_usable(pool: &sqlx::MySqlPool) -> Result<Vec<u64>> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     loop {
@@ -626,7 +626,13 @@ async fn sessions_once_usable(pool: &sqlx::MySqlPool) -> Result<Vec<u64>> {
                 return Err(anyhow::Error::new(error)
                     .context("the pool was not usable after the given-up statements"));
             }
-            Err(_) => tokio::time::sleep(Duration::from_millis(200)).await,
+            Err(sqlx::Error::PoolTimedOut) => {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            Err(error) => {
+                return Err(anyhow::Error::new(error)
+                    .context("a query after the given-up statements failed"));
+            }
         }
     }
 }

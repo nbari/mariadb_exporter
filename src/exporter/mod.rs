@@ -41,7 +41,9 @@ const STARTUP_VERSION_TIMEOUT: Duration = Duration::from_secs(3);
 /// it back; see [`answers_before_release`].
 const RELEASE_GRACE: Duration = Duration::from_secs(1);
 
-/// How long a session is used before the pool replaces it, and how long one may sit idle.
+/// How long a session is used before the pool replaces it. It is replaced when it is
+/// given back past this age, so it is used once more after it. One that sits idle is
+/// closed after between one and two of these, as the pool looks once per period.
 const CONNECTION_LIFETIME: Duration = Duration::from_mins(2);
 
 mod handlers;

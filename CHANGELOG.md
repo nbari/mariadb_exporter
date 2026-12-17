@@ -48,7 +48,8 @@ and release history through 0.12.0.
   reachable again. The connection of an unanswered health ping is now closed at once,
   and any other is closed when nothing has arrived one scrape budget and one second
   after its query was given up. A statement that is only slow keeps its connection until
-  the server ends it, so the exporter still uses at most three sessions.
+  the server ends it, unless part of its result had already arrived, so the exporter
+  still uses at most three sessions.
 - A connection past its two-minute lifetime is replaced after it has answered. The pool
   closed it as soon as it was given back, also when the server still ran its statement,
   and the next query then asked for a fourth session: error 1226 for an account with
