@@ -95,41 +95,49 @@ impl AutoIncrementCollector {
         // `orders`, or `cafe` and `café`, are one name, and each of two such tables was
         // joined to the other's column, with the wrong type for its counter.
         //
-        // The ranking is computed in DOUBLE, so that it is not cut to four decimals and so
-        // that a counter of 0 cannot fail an unsigned subtraction; the published ratio is
+        // The ranking: columns without a value left first, by an exact comparison of the
+        // counter with the last value of the type; then by the share used. The share is a
+        // DOUBLE, so that it is not cut to four decimals and so that a counter of 0 cannot
+        // fail an unsigned subtraction, and a DOUBLE cannot tell a `BIGINT` column with
+        // one value left from one with none: without the first key, twenty such columns
+        // could take the twenty places of an exhausted one. The published ratio is
         // computed from the counter itself, in `used_ratio`.
         let query = format!(
-            "SELECT t.TABLE_SCHEMA, t.TABLE_NAME, c.COLUMN_NAME, c.DATA_TYPE,
-                    CAST(c.COLUMN_TYPE LIKE '%unsigned%' AS SIGNED) AS is_unsigned,
-                    CAST(t.AUTO_INCREMENT AS UNSIGNED) AS next_value
-             FROM information_schema.TABLES t
-             JOIN information_schema.COLUMNS c
-               ON BINARY c.TABLE_SCHEMA = BINARY t.TABLE_SCHEMA
-              AND BINARY c.TABLE_NAME = BINARY t.TABLE_NAME
-             WHERE t.TABLE_SCHEMA NOT IN ({system_schemas}){user_excluded}
-               AND t.AUTO_INCREMENT IS NOT NULL
-               AND t.AUTO_INCREMENT > 0
-               AND c.EXTRA LIKE '%auto_increment%'
-               AND c.DATA_TYPE IN ('tinyint', 'smallint', 'mediumint', 'int', 'bigint')
-             ORDER BY (t.AUTO_INCREMENT - 1e0) / CASE
-                        WHEN c.COLUMN_TYPE LIKE '%unsigned%' THEN
-                          CASE c.DATA_TYPE
-                            WHEN 'tinyint' THEN 255e0
-                            WHEN 'smallint' THEN 65535e0
-                            WHEN 'mediumint' THEN 16777215e0
-                            WHEN 'int' THEN 4294967295e0
-                            ELSE 18446744073709551614e0
-                          END
-                        ELSE
-                          CASE c.DATA_TYPE
-                            WHEN 'tinyint' THEN 127e0
-                            WHEN 'smallint' THEN 32767e0
-                            WHEN 'mediumint' THEN 8388607e0
-                            WHEN 'int' THEN 2147483647e0
-                            ELSE 9223372036854775807e0
-                          END
-                      END DESC,
-                      BINARY t.TABLE_SCHEMA, BINARY t.TABLE_NAME
+            "SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, DATA_TYPE, is_unsigned, next_value
+             FROM (SELECT t.TABLE_SCHEMA, t.TABLE_NAME, c.COLUMN_NAME, c.DATA_TYPE,
+                          CAST(c.COLUMN_TYPE LIKE '%unsigned%' AS SIGNED) AS is_unsigned,
+                          CAST(t.AUTO_INCREMENT AS UNSIGNED) AS next_value,
+                          CASE
+                            WHEN c.COLUMN_TYPE LIKE '%unsigned%' THEN
+                              CASE c.DATA_TYPE
+                                WHEN 'tinyint' THEN 255
+                                WHEN 'smallint' THEN 65535
+                                WHEN 'mediumint' THEN 16777215
+                                WHEN 'int' THEN 4294967295
+                                ELSE 18446744073709551614
+                              END
+                            ELSE
+                              CASE c.DATA_TYPE
+                                WHEN 'tinyint' THEN 127
+                                WHEN 'smallint' THEN 32767
+                                WHEN 'mediumint' THEN 8388607
+                                WHEN 'int' THEN 2147483647
+                                ELSE 9223372036854775807
+                              END
+                          END AS last_value
+                   FROM information_schema.TABLES t
+                   JOIN information_schema.COLUMNS c
+                     ON BINARY c.TABLE_SCHEMA = BINARY t.TABLE_SCHEMA
+                    AND BINARY c.TABLE_NAME = BINARY t.TABLE_NAME
+                   WHERE t.TABLE_SCHEMA NOT IN ({system_schemas}){user_excluded}
+                     AND t.AUTO_INCREMENT IS NOT NULL
+                     AND t.AUTO_INCREMENT > 0
+                     AND c.EXTRA LIKE '%auto_increment%'
+                     AND c.DATA_TYPE IN ('tinyint', 'smallint', 'mediumint', 'int', 'bigint')
+                  ) counters
+             ORDER BY next_value > last_value DESC,
+                      (next_value - 1e0) / last_value DESC,
+                      BINARY TABLE_SCHEMA, BINARY TABLE_NAME
              LIMIT {MAX_COLUMNS}"
         );
 

@@ -304,6 +304,43 @@ async fn test_auto_increment_collector_publishes_the_range_used() -> Result<()> 
     }
 }
 
+/// Twenty BIGINT columns with one value left, whose names sort first. A double ranks them
+/// level with the columns that have none left, and those must still be published.
+async fn check_exhausted_stay_published(
+    admin: &MySqlPool,
+    reader: &MySqlPool,
+    schema: &str,
+    collector: &AutoIncrementCollector,
+    registry: &Registry,
+    exhausted: &[&str],
+) -> Result<()> {
+    let mut near = String::new();
+    for n in 0..MAX_COLUMNS {
+        write!(
+            near,
+            "CREATE TABLE aa_near_{n:02} (id BIGINT AUTO_INCREMENT PRIMARY KEY) \
+             AUTO_INCREMENT=9223372036854775807;"
+        )?;
+    }
+    run_in(admin, schema, &near).await?;
+    collector.collect(reader).await?;
+    let (ratios, series) = published(registry, schema);
+    anyhow::ensure!(series == MAX_COLUMNS, "{series} series published");
+    for column in exhausted {
+        anyhow::ensure!(
+            ratios.get(*column).is_some_and(|ratio| *ratio >= 1.0),
+            "{column} has no value left and is not among the {MAX_COLUMNS} published: {:?}",
+            ratios.keys().collect::<Vec<_>>()
+        );
+    }
+    anyhow::ensure!(
+        ratios.values().filter(|ratio| **ratio >= 1.0).count() == exhausted.len(),
+        "only {} columns have no value left: {ratios:?}",
+        exhausted.len()
+    );
+    Ok(())
+}
+
 async fn check_range_used(admin: &MySqlPool, reader: &MySqlPool, schema: &str) -> Result<()> {
     let collector = AutoIncrementCollector::new();
     let registry = Registry::new();
@@ -390,6 +427,9 @@ async fn check_range_used(admin: &MySqlPool, reader: &MySqlPool, schema: &str) -
         !ratios.contains_key("untouched.id") && ratios.contains_key("filler_13.id"),
         "an untouched column outranked one in use: {ratios:?}"
     );
+
+    check_exhausted_stay_published(admin, reader, schema, &collector, &registry, &exhausted)
+        .await?;
 
     // The tables are gone: so are their series.
     run_in(
