@@ -103,11 +103,12 @@ pub fn new() -> Command {
             Arg::new("listen")
                 .short('l')
                 .long("listen")
-                .help("IP address to bind to (default: [::]:port, accepts both IPv6 and IPv4)")
+                .help("IP address to bind to (default: [::]:port, which usually accepts IPv4 too)")
                 .long_help(
                     "IP address to bind to:\n\
-                     - Not specified (default): Binds to [::]:port which accepts both IPv6 and IPv4 connections.\n\
-                       Falls back to 0.0.0.0:port if IPv6 is not available on the system.\n\
+                     - Not specified (default): Binds to [::]:port, which also accepts IPv4 where the\n\
+                       host maps IPv4 onto IPv6 sockets (the usual setting).\n\
+                       Falls back to 0.0.0.0:port if [::]:port cannot be bound.\n\
                      - Specific IPv4: e.g., '0.0.0.0', '127.0.0.1', '192.168.1.100'\n\
                      - Specific IPv6: e.g., '::', '::1', 'fe80::1'\n\n\
                      Examples:\n\
