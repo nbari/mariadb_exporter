@@ -1,5 +1,5 @@
 use super::super::common;
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use mariadb_exporter::collectors::Collector;
 use mariadb_exporter::collectors::schema::SchemaCollector;
 use prometheus::Registry;
@@ -181,18 +181,25 @@ async fn create_fixture(
     user: &str,
     tables: &str,
 ) -> Result<MySqlPool> {
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+    // `_` and `%` are wildcards in the database name of a grant, also inside backticks:
+    // unescaped, the account would read every schema whose name matches the pattern.
+    let only_this_schema = schema.replace('_', "\\_").replace('%', "\\%");
+    // `tables` needs a default database. It is set on a connection of its own, which is
+    // closed afterwards, so that no pooled connection is left in the fixture's schema.
+    let mut setup = admin.acquire().await?;
+    let created = sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "DROP DATABASE IF EXISTS `{schema}`;
          DROP USER IF EXISTS '{user}'@'%';
          CREATE DATABASE `{schema}`;
          USE `{schema}`;
          {tables}
-         USE mysql;
          CREATE USER '{user}'@'%' IDENTIFIED BY 'reader';
-         GRANT SELECT ON `{schema}`.* TO '{user}'@'%';"
+         GRANT SELECT ON `{only_this_schema}`.* TO '{user}'@'%';"
     )))
-    .execute(admin)
-    .await?;
+    .execute(&mut *setup)
+    .await;
+    setup.close().await?;
+    created?;
 
     let options = MySqlConnectOptions::from_str(&common::get_test_dsn())?
         .username(user)
@@ -205,13 +212,20 @@ async fn create_fixture(
         .await?)
 }
 
+/// Drops the schema and the account, each whether or not the other could be dropped.
 async fn drop_fixture(admin: &MySqlPool, schema: &str, user: &str) -> Result<()> {
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-        "DROP DATABASE IF EXISTS `{schema}`;
-         DROP USER IF EXISTS '{user}'@'%';"
+    let schema_dropped = sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "DROP DATABASE IF EXISTS `{schema}`"
     )))
     .execute(admin)
-    .await?;
+    .await;
+    let user_dropped = sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "DROP USER IF EXISTS '{user}'@'%'"
+    )))
+    .execute(admin)
+    .await;
+    schema_dropped?;
+    user_dropped?;
     Ok(())
 }
 
@@ -252,17 +266,49 @@ async fn test_schema_collector_publishes_data_free() -> Result<()> {
     // Also after a failed setup: whatever it created must not stay behind.
     let dropped = drop_fixture(&admin, SCHEMA, USER).await;
     admin.close().await;
-    checked.and(dropped)
+    match (checked, dropped) {
+        (Err(failed), Err(cleanup)) => {
+            Err(failed.context(format!("and the fixture could not be dropped: {cleanup:#}")))
+        }
+        (checked, dropped) => checked.and(dropped),
+    }
+}
+
+/// What the server reports as `DATA_FREE` for each of `tables`.
+async fn server_figures<const N: usize>(
+    admin: &MySqlPool,
+    schema: &str,
+    tables: [&str; N],
+) -> Result<Vec<Option<u64>>> {
+    let mut figures = Vec::with_capacity(N);
+    for table in tables {
+        figures.push(server_data_free(admin, schema, table).await?);
+    }
+    Ok(figures)
 }
 
 async fn check_data_free(admin: &MySqlPool, reader: &MySqlPool, schema: &str) -> Result<()> {
     const SIZED: [&str; 4] = ["empty_memory", "half_deleted", "no_figure", "small_innodb"];
 
-    let mut before = Vec::new();
-    for table in SIZED {
-        before.push(server_data_free(admin, schema, table).await?);
+    let collector = SchemaCollector::new();
+    let registry = Registry::new();
+    collector.register_metrics(&registry)?;
+
+    // A table in the shared tablespace reports that tablespace's figure, which other
+    // tests move. The collector's reading is compared with the server's only when the
+    // server reported the same before and after it.
+    let mut readings = None;
+    for _ in 0..20 {
+        let before = server_figures(admin, schema, SIZED).await?;
+        collector.collect(reader).await?;
+        if server_figures(admin, schema, SIZED).await? == before {
+            readings = Some(before);
+            break;
+        }
     }
-    let [memory, half_deleted, no_figure, _] = before.as_slice() else {
+    let server = readings.context("DATA_FREE of the fixture kept changing")?;
+
+    let [memory, half_deleted, no_figure, _] = server.as_slice() else {
         anyhow::bail!("one figure per table");
     };
     anyhow::ensure!(
@@ -279,11 +325,6 @@ async fn check_data_free(admin: &MySqlPool, reader: &MySqlPool, schema: &str) ->
     );
     let view = server_data_free(admin, schema, "a_view").await?;
     anyhow::ensure!(view.is_none(), "a view should report NULL, got {view:?}");
-
-    let collector = SchemaCollector::new();
-    let registry = Registry::new();
-    collector.register_metrics(&registry)?;
-    collector.collect(reader).await?;
 
     // The account sees one schema, so these are all the series there are.
     anyhow::ensure!(
@@ -302,17 +343,13 @@ async fn check_data_free(admin: &MySqlPool, reader: &MySqlPool, schema: &str) ->
     );
     anyhow::ensure!(series_count(&registry, DATA_FREE) == 3);
 
-    for (table, before) in SIZED.into_iter().zip(before) {
-        // A table in the shared tablespace reports that tablespace's figure, which other
-        // tests move: the collector read it between these two readings.
-        let after = server_data_free(admin, schema, table).await?;
+    for (table, server) in SIZED.into_iter().zip(server) {
         let published = table_value(&registry, DATA_FREE, schema, table);
         #[allow(clippy::cast_precision_loss)]
-        let matches = |server: Option<u64>| published == server.map(|free| free as f64);
+        let expected = server.map(|free| free as f64);
         anyhow::ensure!(
-            matches(before) || matches(after),
-            "{DATA_FREE} for {table} is {published:?}, information_schema reported \
-             {before:?} before and {after:?} after"
+            published == expected,
+            "{DATA_FREE} for {table} is {published:?}, information_schema reports {server:?}"
         );
     }
     Ok(())
