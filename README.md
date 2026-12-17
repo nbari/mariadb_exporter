@@ -104,6 +104,10 @@ FLUSH PRIVILEGES;
 * TLS required: `mysql://user:password@host/mysql?ssl-mode=REQUIRED`
 * TLS verify identity: `mysql://user:password@host/mysql?ssl-mode=VERIFY_IDENTITY&ssl-ca=/path/to/ca.pem`
 
+TLS is configured only towards MariaDB, in the DSN (`ssl-mode`, `ssl-ca`, `ssl-cert`,
+`ssl-key`). The exporter serves `/metrics` over plain HTTP and has no option for HTTPS;
+put a TLS-terminating proxy in front of it if the scrape must be encrypted.
+
 ### Change Port
 
 Default port is `9306`:

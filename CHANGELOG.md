@@ -33,6 +33,10 @@ and release history through 0.12.0.
   connection of its own, and every scrape reads the version again.
 - `/health` now sends `Content-Type: application/json` with its JSON body, and answers
   `HEAD` with the length and type that `GET` returns.
+- The `Containerfile` no longer suggests `MARIADB_EXPORTER_TLS_CERT` and
+  `MARIADB_EXPORTER_TLS_KEY`. The exporter never read them, so setting them left a
+  plaintext listener without a warning. TLS towards MariaDB is set in the DSN; the
+  metrics endpoint is plain HTTP.
 
 ## [0.12.1]
 
