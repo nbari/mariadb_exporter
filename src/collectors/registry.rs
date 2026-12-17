@@ -3,6 +3,7 @@ use crate::{
         Collector, CollectorType, all_factories,
         config::CollectorConfig,
         exporter::{ScrapeTimer, ScraperCollector},
+        session_lock::SessionLock,
         system::SystemCollector,
     },
     exporter::GIT_COMMIT_HASH,
@@ -243,9 +244,8 @@ pub struct CollectorRegistry {
     scrape_gate: Arc<Semaphore>,
     scrape_timeout: Duration,
     /// Held while a scrape collects, which is when the pool opens sessions. Whoever
-    /// needs a session of the account besides the pool's takes it for that time; see
-    /// [`CollectorRegistry::session_lock`].
-    sessions: Arc<tokio::sync::Mutex<()>>,
+    /// needs a session of the account besides the pool's opens it under this lock.
+    sessions: Arc<SessionLock>,
 }
 
 impl CollectorRegistry {
@@ -328,7 +328,7 @@ impl CollectorRegistry {
             mariadb_up_gauge,
             scraper: scraper_opt,
             scrape_gate: Arc::new(Semaphore::new(1)),
-            sessions: Arc::new(tokio::sync::Mutex::new(())),
+            sessions: Arc::new(SessionLock::default()),
             scrape_timeout: config.scrape_timeout,
         }
     }
@@ -355,16 +355,10 @@ impl CollectorRegistry {
         .await
     }
 
-    /// The lock a scrape holds while it collects.
-    ///
-    /// The pool has three sessions and the documented account may have three. A
-    /// connection outside the pool (the one that tries renewed TLS files) is a fourth: if
-    /// it is opened while a scrape is opening the pool's sessions, the server refuses
-    /// whichever comes last, and that can be a collector's. Opened under this lock it
-    /// meets only sessions that are already there: either it fits, or it is the one that
-    /// is refused. A scrape that arrives meanwhile waits for it.
+    /// The lock a scrape holds while it collects, for a connection that is opened
+    /// outside the pool (the one that tries renewed TLS files); see [`SessionLock`].
     #[must_use]
-    pub fn session_lock(&self) -> Arc<tokio::sync::Mutex<()>> {
+    pub fn session_lock(&self) -> Arc<SessionLock> {
         Arc::clone(&self.sessions)
     }
 
@@ -375,9 +369,9 @@ impl CollectorRegistry {
     /// Returns an error if metric collection or encoding fails
     #[instrument(skip(self, pool), level = "info", err, fields(otel.kind = "internal"))]
     async fn collect_all_inner(&self, pool: &sqlx::MySqlPool) -> anyhow::Result<String> {
-        // Not while a session outside the pool is open; see `session_lock`. The wait is
-        // part of the scrape and of its timeout.
-        let _sessions = self.sessions.lock().await;
+        // Not while a session outside the pool is open; see `SessionLock`. The wait is
+        // part of the scrape and of its timeout, and is bounded there.
+        let _sessions = self.sessions.for_a_scrape().await;
 
         // Increment scrape counter if scraper is available
         if let Some(ref scraper) = self.scraper {
@@ -676,23 +670,58 @@ mod tests {
             .unwrap();
 
         let sessions = registry.session_lock();
-        let held = sessions.lock().await;
+        let (close, closed) = tokio::sync::oneshot::channel::<()>();
+        let connection = tokio::spawn(async move {
+            sessions
+                .outside_a_scrape(Duration::from_secs(3600), closed)
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
         let scraping = registry.clone();
         let mut scrape = tokio::spawn(async move { scraping.collect_all(&pool).await });
         assert!(
             tokio::time::timeout(Duration::from_millis(300), &mut scrape)
                 .await
                 .is_err(),
-            "the scrape went ahead while the lock was held"
+            "the scrape went ahead while the connection was open"
         );
 
-        drop(held);
+        close.send(()).unwrap();
         let output = tokio::time::timeout(Duration::from_secs(10), scrape)
             .await
             .unwrap()
             .unwrap()
             .unwrap();
         assert!(output.contains("mariadb_up 0"), "{output}");
+        assert!(connection.await.unwrap().is_some(), "it was given up");
+    }
+
+    /// A connection outside the pool that does not get anywhere must not cost a scrape
+    /// its deadline.
+    #[tokio::test]
+    async fn a_scrape_with_a_short_deadline_outlasts_a_slow_connection_outside_the_pool() {
+        let config = CollectorConfig::new()
+            .with_enabled(&["exporter".to_string()])
+            .with_scrape_timeout(Duration::from_secs(2));
+        let registry = CollectorRegistry::new(&config);
+        let pool = MySqlPoolOptions::new()
+            .acquire_timeout(Duration::from_millis(100))
+            .connect_lazy("mysql://invalid:invalid@127.0.0.1:1/invalid")
+            .unwrap();
+
+        let sessions = registry.session_lock();
+        let connection = tokio::spawn(async move {
+            sessions
+                .outside_a_scrape(Duration::from_millis(200), std::future::pending::<()>())
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // Not `ScrapeError::Timeout`: the scrape collected.
+        let output = registry.collect_all(&pool).await.unwrap();
+        assert!(output.contains("mariadb_up 0"), "{output}");
+        assert!(connection.await.unwrap().is_none(), "it was not given up");
     }
 
     #[tokio::test]

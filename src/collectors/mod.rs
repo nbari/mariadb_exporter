@@ -180,6 +180,7 @@ pub mod blocking;
 pub mod config;
 pub(crate) mod host_system;
 pub mod registry;
+pub mod session_lock;
 
 /// Wall-clock budget for one `/metrics` scrape when `--scrape.timeout-ms` is not set.
 ///

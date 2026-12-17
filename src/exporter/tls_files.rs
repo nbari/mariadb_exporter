@@ -23,13 +23,14 @@
 //!   account may have exactly three (`MAX_USER_CONNECTIONS 3`). A server that refuses it
 //!   for that limit alone has verified the files all the same; see
 //!   [`refused_for_the_limit_only`]. And it is opened while no scrape runs, so that it
-//!   cannot take the session a collector is about to open; see
-//!   `CollectorRegistry::session_lock`. A scrape that arrives meanwhile waits, for the
-//!   milliseconds a handshake takes and at most [`VERIFY_TIMEOUT`] and [`GOODBYE_TIMEOUT`].
+//!   cannot take the session a collector is about to open; see [`SessionLock`]. A scrape
+//!   that arrives meanwhile waits for the milliseconds a handshake takes, and at most
+//!   [`SCRAPE_PATIENCE`]: then the connection is given up and the next check tries again.
 //! - The task, not the request handlers, reads the files, in a thread of its own: a
 //!   mount that stalls delays the check, and neither a scrape, a health probe nor the
 //!   shutdown of the process.
 
+use crate::collectors::session_lock::SessionLock;
 use crate::collectors::util::{
     mysql_error_number, printable_connect_error, replace_base_connect_options,
 };
@@ -48,7 +49,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::{Mutex, oneshot},
+    sync::oneshot,
     task::JoinHandle,
     time::{MissedTickBehavior, interval, timeout},
 };
@@ -63,6 +64,11 @@ const CHECK_INTERVAL: Duration = Duration::from_secs(10);
 /// the next check waits for the same read, so a stalled mount holds one thread, not one
 /// more with every check.
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long a scrape waits for the verifying connection before that connection is given
+/// up. A scrape has a deadline of its own (`--scrape.timeout-ms`), and a server that is
+/// slow to accept a new connection may still answer on the ones the pool has.
+const SCRAPE_PATIENCE: Duration = Duration::from_secs(1);
 
 /// How long startup waits for the file system to say what the TLS parameters name.
 const PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(1);
@@ -117,7 +123,7 @@ impl TlsFile {
     }
 }
 
-/// The running task of [`watch`]. Dropping it stops the task.
+/// The running task of [`watch_tls_files`]. Dropping it stops the task.
 pub struct Watch(JoinHandle<()>);
 
 impl Drop for Watch {
@@ -134,8 +140,10 @@ impl Drop for Watch {
 /// thread of its own and is skipped when the file system does not answer in time.
 ///
 /// It catches a parameter that is wrong, once: what the path names a moment later, when
-/// `SQLx` reads it for the first connection, is not checked again. From the first
-/// verified check on, `SQLx` reads no path at all.
+/// `SQLx` reads it for the first connection, is not checked again, and a file system that
+/// does not answer here will not answer `SQLx` either. That first read is `SQLx`'s, as
+/// it was before this module existed. From the first verified check on, `SQLx` reads no
+/// path at all.
 ///
 /// # Errors
 ///
@@ -177,7 +185,11 @@ pub async fn preflight(dsn: &SecretString) -> Result<()> {
 ///
 /// `sessions` is the lock a scrape holds while it collects
 /// (`CollectorRegistry::session_lock`): the verifying connection is opened under it.
-pub fn watch(dsn: &SecretString, pool: MySqlPool, sessions: Arc<Mutex<()>>) -> Option<Watch> {
+pub fn watch_tls_files(
+    dsn: &SecretString,
+    pool: MySqlPool,
+    sessions: Arc<SessionLock>,
+) -> Option<Watch> {
     let files = watched(dsn);
     if files.is_empty() {
         return None;
@@ -249,14 +261,14 @@ struct Watcher {
     /// Why the last check kept the options, so that the same reason is logged once.
     problem: Option<String>,
     /// Held by a scrape while it collects, and by the verifying connection.
-    sessions: Arc<Mutex<()>>,
+    sessions: Arc<SessionLock>,
 }
 
 impl Watcher {
     const fn new(
         dsn: SecretString,
         files: Vec<(TlsFile, PathBuf)>,
-        sessions: Arc<Mutex<()>>,
+        sessions: Arc<SessionLock>,
     ) -> Self {
         Self {
             dsn,
@@ -278,7 +290,9 @@ impl Watcher {
     async fn check_tls_files(&mut self, pool: &MySqlPool) {
         let first = self.installed.is_none();
         let sessions = Arc::clone(&self.sessions);
-        let verify = |options| while_no_scrape_runs(sessions, opens_a_connection(options));
+        let verify = |options| async move {
+            while_no_scrape_runs(&sessions, SCRAPE_PATIENCE, opens_a_connection(options)).await
+        };
         match self.renewal_step(verify).await {
             Step::Unchanged => self.problem = None,
             Step::Renewed(options) => {
@@ -449,11 +463,25 @@ fn read_regular_file(file: TlsFile, path: &Path) -> Result<Vec<u8>, String> {
 ///
 /// A scrape is when the pool opens its sessions. With the lock held, the connection
 /// meets only the sessions that are there already: it fits beside them, or the server
-/// refuses it and not a collector's. `/health` takes a session of the pool without this
-/// lock; it needs one, which is there unless the pool is empty.
-async fn while_no_scrape_runs<F: Future>(sessions: Arc<Mutex<()>>, verify: F) -> F::Output {
-    let _sessions = sessions.lock().await;
-    verify.await
+/// refuses it and not a collector's. A scrape that has waited `patience` ends the
+/// attempt: the files stay unverified until the next check. `/health` takes a session of
+/// the pool without this lock; it needs one, which is there unless the pool is empty.
+async fn while_no_scrape_runs<F>(
+    sessions: &SessionLock,
+    patience: Duration,
+    verify: F,
+) -> Result<()>
+where
+    F: Future<Output = Result<()>>,
+{
+    sessions
+        .outside_a_scrape(patience, verify)
+        .await
+        .unwrap_or_else(|| {
+            Err(anyhow!(
+                "connecting was given up after a scrape had waited {patience:?} for it"
+            ))
+        })
 }
 
 /// Opens one connection that uses TLS and closes it again.
@@ -687,7 +715,7 @@ mod tests {
             key.display()
         );
         let files = tls_files(&dsn);
-        Watcher::new(SecretString::from(dsn), files, Arc::new(Mutex::new(())))
+        Watcher::new(SecretString::from(dsn), files, Arc::default())
     }
 
     /// One check whose verifying connection succeeds or fails as told; `verified`
@@ -897,14 +925,18 @@ mod tests {
     /// The verifying connection is not opened while a scrape opens the pool's sessions.
     #[tokio::test]
     async fn the_verifying_connection_waits_for_a_scrape_to_end() -> Result<()> {
-        let sessions = Arc::new(Mutex::new(()));
+        let sessions = Arc::new(SessionLock::default());
         let opened = Arc::new(AtomicUsize::new(0));
-        let scrape = sessions.clone().lock_owned().await;
+        let scrape = sessions.for_a_scrape().await;
 
-        let counting = Arc::clone(&opened);
-        let mut verifying = tokio::spawn(while_no_scrape_runs(Arc::clone(&sessions), async move {
-            counting.fetch_add(1, Ordering::Relaxed);
-        }));
+        let (lock, counting) = (Arc::clone(&sessions), Arc::clone(&opened));
+        let mut verifying = tokio::spawn(async move {
+            let verify = async move {
+                counting.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            };
+            while_no_scrape_runs(&lock, SCRAPE_PATIENCE, verify).await
+        });
         assert!(
             timeout(Duration::from_millis(200), &mut verifying)
                 .await
@@ -914,8 +946,49 @@ mod tests {
         assert_eq!(opened.load(Ordering::Relaxed), 0);
 
         drop(scrape);
-        timeout(Duration::from_secs(5), verifying).await??;
+        timeout(Duration::from_secs(5), verifying).await???;
         assert_eq!(opened.load(Ordering::Relaxed), 1);
+        Ok(())
+    }
+
+    /// Files that a slow server could not confirm before a scrape needed the sessions
+    /// are not in use, and are tried again: the attempt that was given up counts as one
+    /// that failed.
+    #[tokio::test]
+    async fn files_whose_verification_gave_way_to_a_scrape_are_tried_again() -> Result<()> {
+        let dir = TempDir::new()?;
+        let (ca, cert, key) = dir.files()?;
+        let mut watcher = watcher(&ca, &cert, &key);
+        let sessions = Arc::clone(&watcher.sessions);
+
+        let lock = Arc::clone(&sessions);
+        let patience = Duration::from_millis(100);
+        let never = move |_| async move {
+            while_no_scrape_runs(&lock, patience, std::future::pending()).await
+        };
+        let slow = tokio::spawn(async move {
+            let outcome = watcher.renewal_step(never).await;
+            (watcher, outcome)
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let scrape = timeout(Duration::from_secs(5), sessions.for_a_scrape()).await?;
+        let (mut watcher, outcome) = slow.await?;
+        let Step::Kept(reason) = outcome else {
+            anyhow::bail!("files that were not verified are in use");
+        };
+        assert_eq!(
+            reason,
+            "they could not be verified: connecting was given up after a scrape had waited \
+             100ms for it"
+        );
+        assert!(watcher.installed.is_none());
+        drop(scrape);
+
+        let verified = AtomicUsize::new(0);
+        assert!(matches!(
+            step(&mut watcher, true, &verified).await,
+            Step::Renewed(_)
+        ));
         Ok(())
     }
 

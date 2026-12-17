@@ -97,7 +97,7 @@ pub async fn new(
     // After the base options are set: the task replaces them, and the pool's, when the
     // TLS files are renewed. It opens its connection while no scrape runs, and stops when
     // this function returns.
-    let _tls_files = tls_files::watch(&dsn, pool.clone(), registry.session_lock());
+    let _tls_files = tls_files::watch_tls_files(&dsn, pool.clone(), registry.session_lock());
 
     let app = build_router(pool.clone(), registry);
 
