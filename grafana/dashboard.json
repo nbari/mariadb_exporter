@@ -6929,7 +6929,7 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "description": "Allocated but unused bytes (DATA_FREE) for the same tables (up to 20). A coarse signal: InnoDB counts free extents of the tablespace, not free space inside pages, so a small table can stay at 0 and a growing table can show a few MiB of preallocated extents. For a table stored in the shared (system) tablespace the figure is that tablespace's and repeats across tables and partitions. What the figure covers depends on the engine: MyISAM and MEMORY report the bytes that deleted rows left unused. For an InnoDB table with a file of its own, a large value next to a small table size means the file holds unused space; rebuilding the table may give it back, and this gauge does not say how much.",
+          "description": "Allocated but unused bytes (DATA_FREE) for the same tables (up to 20). A coarse signal: InnoDB counts free extents of the tablespace, not free space inside pages, so a small table can stay at 0 and a growing table can show a few MiB of preallocated extents. For a table stored in the shared (system) tablespace the figure is that tablespace's and repeats across tables and partitions. What the figure covers depends on the engine: MyISAM reports the unused bytes of its data file, left by deleted rows and by rows an update made shorter; MEMORY reports the bytes of deleted rows. For an InnoDB table with a file of its own, a large value next to a small table size means the file holds unused space; rebuilding the table may give it back, and this gauge does not say how much.",
           "fieldConfig": {
             "defaults": {
               "color": {

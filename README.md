@@ -199,9 +199,10 @@ mariadb_exporter \
     can stay at 0 after deletes, and a growing one can show a few MiB of preallocated
     extents. For a table stored in the shared (system) tablespace the figure is that
     tablespace's: it repeats across such tables and a partitioned table adds it once per
-    partition. MyISAM and MEMORY report the bytes that deleted rows left unused. The
-    tables (up to 20) are chosen by data + index size, so a large table that was emptied
-    can leave the list while its file is still big.
+    partition. MyISAM reports the unused bytes of its data file, left by deleted rows and
+    by rows an update made shorter; MEMORY reports the bytes of deleted rows. The tables
+    (up to 20) are chosen by data + index size, so a large table that was emptied can
+    leave the list while its file is still big.
 - `locks`, `metadata` – Require `performance_schema` enabled
 - `userstat` – Requires `@@userstat=1` and `USER_STATISTICS` enabled
 - `system` – Reads the OS, not the database. Only enable it when the exporter runs on the same host as `MariaDB`; on managed services (RDS, SkySQL, …) it would describe the exporter's host instead

@@ -174,7 +174,8 @@ fn tables_of(registry: &Registry, family: &str, schema: &str) -> Vec<String> {
 ///
 /// `information_schema.tables` lists only what the session may see, so through this pool
 /// the collector's "20 largest tables" are the fixture's, whatever else the test server
-/// holds and whatever other tests create meanwhile.
+/// holds and whatever other tests create meanwhile. The one exception is a table the
+/// server grants to `PUBLIC`, which every account sees; the test then says so.
 async fn create_fixture(
     admin: &MySqlPool,
     schema: &str,
