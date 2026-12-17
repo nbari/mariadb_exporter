@@ -38,17 +38,17 @@ impl Source {
 
     /// The reads the source has counted, as one branch of the collector's `UNION ALL`:
     /// schema, table and index name as bytes, four columns that only an index's own row
-    /// fills, the rows read, and no size.
+    /// fills, the rows read, and no sizes.
     const fn reads(self) -> &'static str {
         match self {
             Self::Userstat => {
                 "SELECT CAST(TABLE_SCHEMA AS BINARY), CAST(TABLE_NAME AS BINARY),
-                        CAST(INDEX_NAME AS BINARY), NULL, NULL, NULL, NULL, ROWS_READ, NULL
+                        CAST(INDEX_NAME AS BINARY), NULL, NULL, NULL, NULL, ROWS_READ, NULL, NULL
                  FROM information_schema.INDEX_STATISTICS"
             }
             Self::PerformanceSchema => {
                 "SELECT CAST(OBJECT_SCHEMA AS BINARY), CAST(OBJECT_NAME AS BINARY),
-                        CAST(INDEX_NAME AS BINARY), NULL, NULL, NULL, NULL, COUNT_READ, NULL
+                        CAST(INDEX_NAME AS BINARY), NULL, NULL, NULL, NULL, COUNT_READ, NULL, NULL
                  FROM performance_schema.table_io_waits_summary_by_index_usage
                  WHERE OBJECT_TYPE = 'TABLE' AND INDEX_NAME IS NOT NULL"
             }
@@ -85,6 +85,10 @@ type IndexRow = (String, String, String, i64, i64, Option<i64>, i64, i64, i64);
 /// (`mysql.innodb_index_stats`), summed over the partitions of a table. It is as old as
 /// those statistics, and other engines have none: their unused indexes are counted, not
 /// listed.
+///
+/// Only the indexes of tables the exporter's account can see are counted and listed:
+/// `information_schema.STATISTICS` shows nothing else. With the documented account that
+/// is every table; with a narrower one the count is that of the schemas it may read.
 #[derive(Clone)]
 pub struct IndexUsageCollector {
     rows_read: IntGaugeVec,
@@ -214,7 +218,8 @@ impl IndexUsageCollector {
              FROM information_schema.GLOBAL_STATUS
              WHERE VARIABLE_NAME IN ('PERFORMANCE_SCHEMA_INDEX_STAT_LOST',
                                      'PERFORMANCE_SCHEMA_TABLE_INSTANCES_LOST',
-                                     'PERFORMANCE_SCHEMA_TABLE_HANDLES_LOST')",
+                                     'PERFORMANCE_SCHEMA_TABLE_HANDLES_LOST',
+                                     'PERFORMANCE_SCHEMA_THREAD_INSTANCES_LOST')",
         )
         .fetch_one(pool)
         .await;
@@ -237,9 +242,38 @@ impl IndexUsageCollector {
         .fetch_one(pool)
         .await;
         match self.answered("performance_schema.setup_objects", watched)? {
-            Some((1.., 0)) => Ok(Some(Source::PerformanceSchema)),
+            Some((1.., 0)) => {}
             watched => {
                 debug!(?watched, "performance_schema does not watch every table; skipping");
+                return Ok(None);
+            }
+        }
+        // While the `thread_instrumentation` consumer is on, a read counts only if the
+        // thread that makes it is instrumented (measured on 11.4: after `UPDATE
+        // performance_schema.threads SET INSTRUMENTED = 'NO'` for a session, or with the
+        // row of `setup_actors` disabled for a new one, its reads left `COUNT_READ` as it
+        // was; with the consumer off they were counted). So every account has to be
+        // instrumented, and every thread there is. A thread that was not and is gone has
+        // left no trace: like the moment the counting began, that cannot be known.
+        let threads = sqlx::query_as::<_, (i64, i64, i64, i64)>(
+            "SELECT (SELECT COUNT(*) FROM performance_schema.setup_consumers
+                     WHERE NAME = 'thread_instrumentation' AND ENABLED = 'YES'),
+                    (SELECT COUNT(*) FROM performance_schema.setup_actors
+                     WHERE HOST = '%' AND USER = '%' AND ENABLED = 'YES'),
+                    (SELECT COUNT(*) FROM performance_schema.setup_actors
+                     WHERE ENABLED <> 'YES'),
+                    (SELECT COUNT(*) FROM performance_schema.threads
+                     WHERE INSTRUMENTED <> 'YES')",
+        )
+        .fetch_one(pool)
+        .await;
+        match self.answered("performance_schema thread instrumentation", threads)? {
+            Some((0, ..) | (_, 1.., 0, 0)) => Ok(Some(Source::PerformanceSchema)),
+            threads => {
+                debug!(
+                    ?threads,
+                    "performance_schema does not count the reads of every thread; skipping"
+                );
                 Ok(None)
             }
         }
@@ -267,7 +301,13 @@ impl IndexUsageCollector {
 
         // Three lists are brought together by the name of the index: the indexes that
         // exist (`STATISTICS`, one row per column: the first column stands for the index),
-        // the reads the source counted, and the sizes `InnoDB` has on record per partition.
+        // the reads the source counted, and the sizes `InnoDB` has on record.
+        //
+        // `InnoDB` records a partition as `table#P#partition`, which is also what a table
+        // is called that has `#P#` in its own name. Each such row is therefore offered
+        // twice, under the name as it stands and under the name before the last `#P#`,
+        // and an index takes the sizes recorded under its table's own name if there are
+        // any, else the sum of those of its partitions.
         //
         // They are stacked and grouped, not joined. Joined, the server compared every
         // index with every row of the reads: 8.5 s for 8000 indexes with `userstat`, 4.9 s
@@ -301,26 +341,34 @@ impl IndexUsageCollector {
                         MAX(u.index_name) AS index_name,
                         COALESCE(SUM(u.rows_read), 0) AS rows_read,
                         (MAX(u.droppable) = 1 AND COALESCE(SUM(u.rows_read), 0) = 0) AS unused,
-                        SUM(u.size_bytes) AS size_bytes
+                        COALESCE(SUM(u.size_bytes), SUM(u.partition_bytes)) AS size_bytes
                  FROM (
                    SELECT CAST(s.TABLE_SCHEMA AS BINARY) AS s, CAST(s.TABLE_NAME AS BINARY) AS t,
                           CAST(s.INDEX_NAME AS BINARY) AS i,
                           s.TABLE_SCHEMA AS table_schema, s.TABLE_NAME AS table_name,
                           s.INDEX_NAME AS index_name,
                           (s.NON_UNIQUE = 1 AND s.INDEX_TYPE IN ('BTREE', 'HASH')) AS droppable,
-                          NULL AS rows_read, NULL AS size_bytes
+                          NULL AS rows_read, NULL AS size_bytes, NULL AS partition_bytes
                    FROM information_schema.STATISTICS s
                    WHERE s.SEQ_IN_INDEX = 1
                      AND s.TABLE_SCHEMA NOT IN ({system_schemas}){user_excluded}
                    UNION ALL
                    {reads}
                    UNION ALL
-                   SELECT CAST(database_name AS BINARY),
-                          CAST(SUBSTRING_INDEX(table_name, '#P#', 1) AS BINARY),
+                   SELECT CAST(database_name AS BINARY), CAST(table_name AS BINARY),
                           CAST(index_name AS BINARY), NULL, NULL, NULL, NULL, NULL,
-                          stat_value * @@innodb_page_size
+                          stat_value * @@innodb_page_size, NULL
                    FROM mysql.innodb_index_stats
                    WHERE stat_name = 'size'
+                   UNION ALL
+                   SELECT CAST(database_name AS BINARY),
+                          CAST(LEFT(table_name, CHAR_LENGTH(table_name) - 3
+                                    - CHAR_LENGTH(SUBSTRING_INDEX(table_name, '#P#', -1)))
+                               AS BINARY),
+                          CAST(index_name AS BINARY), NULL, NULL, NULL, NULL, NULL,
+                          NULL, stat_value * @@innodb_page_size
+                   FROM mysql.innodb_index_stats
+                   WHERE stat_name = 'size' AND table_name LIKE '%#P#%'
                  ) u
                  GROUP BY u.s, u.t, u.i
                  HAVING MAX(u.droppable) IS NOT NULL

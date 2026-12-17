@@ -11,6 +11,7 @@ use mariadb_exporter::collectors::Collector;
 use mariadb_exporter::collectors::index_usage::{IndexUsageCollector, MAX_INDEXES};
 use prometheus::Registry;
 use sqlx::MySqlPool;
+use sqlx::mysql::{MySqlConnectOptions, MySqlPoolOptions};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
@@ -33,10 +34,14 @@ const FILLERS: usize = 22;
 /// Not among them, although nothing reads them either: `orders.uq_ref` (unique),
 /// `docs.ft_body` (full-text), the primary keys, and `Mixed.by_k`, which the workload does
 /// read and which differs from the unused `mixed.by_k` only in the case of its table.
-const UNUSED: [(&str, &str); 5] = [
+const UNUSED: [(&str, &str); 8] = [
     ("orders", "never_read"),
     ("mixed", "by_k"),
     ("parted", "by_v"),
+    // `#P#` is how InnoDB names a partition, and also part of these tables' own names.
+    ("tag", "by_k"),
+    ("tag#P#x", "by_k"),
+    ("par#P#ted", "by_v"),
     ("my", "by_j"),
     // Backs a foreign key and nothing else. Documented: the checks of the constraint are
     // not counted as reads, by either source.
@@ -81,9 +86,19 @@ async fn create_fixture(pool: &MySqlPool) -> Result<()> {
              FOREIGN KEY (parent_id) REFERENCES parent (id)
          ) ENGINE=InnoDB;
          INSERT INTO parent VALUES (1), (2);
-         INSERT INTO child VALUES (1, 1);"
+         INSERT INTO child VALUES (1, 1);
+         CREATE TABLE tag (id INT PRIMARY KEY, k INT, KEY by_k (k)) ENGINE=InnoDB;
+         INSERT INTO tag SELECT seq, seq FROM seq_1_to_1500;
+         CREATE TABLE `tag#P#x` (id INT PRIMARY KEY, k INT, KEY by_k (k)) ENGINE=InnoDB;
+         INSERT INTO `tag#P#x` SELECT seq, seq FROM seq_1_to_6000;
+         CREATE TABLE `par#P#ted` (id INT PRIMARY KEY, v INT, KEY by_v (v))
+             ENGINE=InnoDB PARTITION BY HASH (id) PARTITIONS 2;
+         INSERT INTO `par#P#ted` VALUES (1, 1), (2, 2);"
     );
-    let mut sized = String::from("ANALYZE TABLE orders, Mixed, mixed, parted, docs, parent, child");
+    let mut sized = String::from(
+        "ANALYZE TABLE orders, Mixed, mixed, parted, docs, parent, child, tag, `tag#P#x`, \
+         `par#P#ted`",
+    );
     for filler in 1..=FILLERS {
         write!(
             statements,
@@ -228,7 +243,7 @@ async fn check_fixture(pool: &MySqlPool, source: &str) -> Result<()> {
         "{source}: mixed.by_k was given the reads of Mixed.by_k"
     );
 
-    // Unused: the five named ones and the index of every filler table.
+    // Unused: the named ones and the index of every filler table.
     let expected = f64::from(u32::try_from(UNUSED.len() + FILLERS)?);
     let unused = single(&registry, UNUSED_INDEXES, None);
     anyhow::ensure!(
@@ -254,20 +269,44 @@ async fn check_sizes(
     let page: f64 = sqlx::query_scalar("SELECT CAST(@@innodb_page_size AS DOUBLE)")
         .fetch_one(pool)
         .await?;
-    // What InnoDB says of `orders.never_read`, read the plain way.
-    let never_read: f64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "SELECT CAST(stat_value * @@innodb_page_size AS DOUBLE) FROM mysql.innodb_index_stats
-         WHERE database_name = '{SCHEMA}' AND table_name = 'orders'
-           AND index_name = 'never_read' AND stat_name = 'size'"
-    )))
-    .fetch_one(pool)
-    .await?;
+    // What InnoDB says of an index of a table that is not partitioned, read the plain way.
+    let recorded = async |table: &str, index: &str| -> Result<f64> {
+        Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT CAST(stat_value * @@innodb_page_size AS DOUBLE)
+             FROM mysql.innodb_index_stats
+             WHERE database_name = '{SCHEMA}' AND table_name = '{table}'
+               AND index_name = '{index}' AND stat_name = 'size'"
+        )))
+        .fetch_one(pool)
+        .await?)
+    };
+    let never_read = recorded("orders", "never_read").await?;
     anyhow::ensure!(never_read > 10.0 * page, "never_read is {never_read} bytes");
+    // Two tables, not a table and its partition `x`: each has its own size.
+    let tag = recorded("tag", "by_k").await?;
+    let tag_x = recorded("tag#P#x", "by_k").await?;
+    anyhow::ensure!(
+        page < tag && tag < tag_x,
+        "tag.by_k is {tag} bytes and `tag#P#x`.by_k {tag_x}"
+    );
 
     for (table, index, bytes, why) in [
         ("orders", "never_read", never_read, "the largest"),
         // One page in each of three partitions.
         ("parted", "by_v", 3.0 * page, "summed over its partitions"),
+        ("tag", "by_k", tag, "its own, without that of `tag#P#x`"),
+        (
+            "tag#P#x",
+            "by_k",
+            tag_x,
+            "a table of that name, not a partition",
+        ),
+        (
+            "par#P#ted",
+            "by_v",
+            2.0 * page,
+            "two partitions of a table with #P# in its name",
+        ),
         (
             "child",
             "fk_parent",
@@ -364,11 +403,75 @@ async fn performance_schema_then_userstat(pool: &MySqlPool) -> Result<()> {
          WHERE OBJECT_TYPE = 'TABLE' AND OBJECT_SCHEMA = 'mdbexp_idx'",
     )
     .await?;
+    uninstrumented_threads(pool).await?;
 
     // `userstat` wins once it is on. It counts from now: the same workload again.
     execute(pool, "SET GLOBAL userstat = 1").await?;
     run_workload_again(pool).await?;
     check_fixture(pool, "userstat").await
+}
+
+/// While the `thread_instrumentation` consumer is on, the Performance Schema counts the
+/// reads of instrumented threads only. A session that is not instrumented reads through
+/// an index, and the index stays at no reads.
+async fn uninstrumented_threads(pool: &MySqlPool) -> Result<()> {
+    // New sessions of every account.
+    execute(
+        pool,
+        "UPDATE performance_schema.setup_actors SET ENABLED = 'NO'",
+    )
+    .await?;
+    check_nothing(pool, "no account is instrumented").await?;
+    // With the consumer off the threads are not asked, and every read is counted.
+    execute(
+        pool,
+        "UPDATE performance_schema.setup_consumers SET ENABLED = 'NO'
+         WHERE NAME = 'thread_instrumentation'",
+    )
+    .await?;
+    let (collector, registry) = seeded_collector()?;
+    collector.collect(pool).await?;
+    anyhow::ensure!(
+        single(&registry, SOURCE_INFO, Some("performance_schema")) == Some(1.0),
+        "without thread instrumentation every read is counted, whatever the accounts"
+    );
+    execute(
+        pool,
+        "UPDATE performance_schema.setup_consumers SET ENABLED = 'YES'
+         WHERE NAME = 'thread_instrumentation'",
+    )
+    .await?;
+    execute(
+        pool,
+        "UPDATE performance_schema.setup_actors SET ENABLED = 'YES'",
+    )
+    .await?;
+
+    // One session that is there now.
+    let mut session = pool.acquire().await?;
+    sqlx::raw_sql(
+        "UPDATE performance_schema.threads SET INSTRUMENTED = 'NO'
+         WHERE PROCESSLIST_ID = CONNECTION_ID()",
+    )
+    .execute(&mut *session)
+    .await?;
+    let checked = check_nothing(pool, "a session is not instrumented").await;
+    sqlx::raw_sql(
+        "UPDATE performance_schema.threads SET INSTRUMENTED = 'YES'
+         WHERE PROCESSLIST_ID = CONNECTION_ID()",
+    )
+    .execute(&mut *session)
+    .await?;
+    drop(session);
+    checked?;
+
+    let (collector, registry) = seeded_collector()?;
+    collector.collect(pool).await?;
+    anyhow::ensure!(
+        single(&registry, SOURCE_INFO, Some("performance_schema")) == Some(1.0),
+        "with every account and thread instrumented again the source is back"
+    );
+    Ok(())
 }
 
 /// [`run_workload`], with the row its `DELETE` removed put back first.
@@ -393,7 +496,77 @@ async fn reads_and_unused_indexes_come_from_the_performance_schema_or_from_users
     checked
 }
 
-async fn no_source_then_userstat_then_none(pool: &MySqlPool) -> Result<()> {
+/// An account that may read one schema is told about the indexes of that schema, and of
+/// no other: `information_schema.STATISTICS` lists nothing else, whatever the statistics
+/// tables hold.
+async fn a_narrower_account_sees_its_schemas_only(
+    server: &common::containers::MariaDb,
+    admin: &MySqlPool,
+) -> Result<()> {
+    const OTHER: &str = "mdbexp_idx_other";
+    const READER: &str = "mdbexp_idx_reader";
+    execute(
+        admin,
+        &format!(
+            "CREATE DATABASE `{OTHER}`;
+             CREATE TABLE `{OTHER}`.lonely (id INT PRIMARY KEY, v INT, KEY by_v (v)) ENGINE=InnoDB;
+             INSERT INTO `{OTHER}`.lonely VALUES (1, 1);
+             SELECT v FROM `{OTHER}`.lonely WHERE id = 1;
+             CREATE USER '{READER}'@'%' IDENTIFIED BY 'reader';
+             GRANT SELECT ON `mdbexp\\_idx\\_other`.* TO '{READER}'@'%';
+             GRANT SELECT ON mysql.innodb_index_stats TO '{READER}'@'%';"
+        ),
+    )
+    .await?;
+    let reader = MySqlPoolOptions::new()
+        .max_connections(2)
+        .acquire_timeout(std::time::Duration::from_secs(10))
+        .connect_with(
+            MySqlConnectOptions::new()
+                .host(&server.host)
+                .port(server.port)
+                .username(READER)
+                .password("reader")
+                .database(OTHER),
+        )
+        .await?;
+
+    let (collector, registry) = seeded_collector()?;
+    let collected = collector.collect(&reader).await;
+    reader.close().await;
+    collected?;
+
+    let unused = single(&registry, UNUSED_INDEXES, None);
+    anyhow::ensure!(
+        unused == Some(1.0),
+        "the reader sees one unused index, {unused:?} are counted"
+    );
+    for family in [ROWS_READ, UNUSED_INDEX_SIZE] {
+        let schemas: Vec<String> = registry
+            .gather()
+            .iter()
+            .filter(|f| f.name() == family)
+            .flat_map(|f| f.get_metric().iter())
+            .flat_map(|metric| metric.get_label().iter())
+            .filter(|label| label.name() == "schema")
+            .map(|label| label.value().to_string())
+            .collect();
+        anyhow::ensure!(
+            schemas == [OTHER],
+            "{family} names the schemas {schemas:?} to an account that reads {OTHER} only"
+        );
+    }
+    execute(
+        admin,
+        &format!("DROP USER '{READER}'@'%'; DROP DATABASE `{OTHER}`"),
+    )
+    .await
+}
+
+async fn no_source_then_userstat_then_none(
+    server: &common::containers::MariaDb,
+    pool: &MySqlPool,
+) -> Result<()> {
     create_fixture(pool).await?;
     run_workload(pool).await?;
     // Neither source counts: "no reads on record" would be true of every index.
@@ -402,6 +575,7 @@ async fn no_source_then_userstat_then_none(pool: &MySqlPool) -> Result<()> {
     execute(pool, "SET GLOBAL userstat = 1").await?;
     run_workload_again(pool).await?;
     check_fixture(pool, "userstat").await?;
+    a_narrower_account_sees_its_schemas_only(server, pool).await?;
 
     // Switched off, the table keeps what it counted and counts no more. It is no longer
     // a statement about which indexes are read.
@@ -418,7 +592,7 @@ async fn no_source_then_userstat_then_none(pool: &MySqlPool) -> Result<()> {
 
 #[tokio::test]
 async fn without_a_source_that_counts_nothing_is_published() -> Result<()> {
-    let Some((_container, pool)) = common::containers::isolated_mariadb(
+    let Some((server, pool)) = common::containers::isolated_mariadb(
         "without_a_source_that_counts_nothing_is_published",
         &[],
     )
@@ -426,7 +600,7 @@ async fn without_a_source_that_counts_nothing_is_published() -> Result<()> {
     else {
         return Ok(());
     };
-    let checked = no_source_then_userstat_then_none(&pool).await;
+    let checked = no_source_then_userstat_then_none(&server, &pool).await;
     pool.close().await;
     checked
 }

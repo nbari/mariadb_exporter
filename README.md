@@ -270,13 +270,19 @@ mariadb_exporter \
     (`mariadb_index_usage_source_info{source="userstat"}`), else
   - `performance_schema.table_io_waits_summary_by_index_usage`
     (`source="performance_schema"`), while the Performance Schema is on with its
-    default table instrumentation, watches every table (`setup_objects`) and has not
-    run out of room for tables (`Performance_schema_table_instances_lost`,
-    `..._table_handles_lost` and `..._index_stat_lost` at 0).
+    default table instrumentation, watches every table (`setup_objects`), counts the
+    reads of every session (`setup_actors` as shipped and no thread with
+    `INSTRUMENTED = 'NO'`, unless the `thread_instrumentation` consumer is off) and
+    has not run out of room (`Performance_schema_table_instances_lost`,
+    `..._table_handles_lost`, `..._index_stat_lost` and `..._thread_instances_lost`
+    at 0).
 
   It also reads `information_schema.STATISTICS`, which opens every table (as the
   `schema` collector does), and `mysql.innodb_index_stats` for the sizes; `SELECT` on
   `*.*` covers both (included in recommended setup). `--exclude-databases` applies.
+  Only the indexes of tables the exporter's account can see are counted and listed:
+  with an account that may read some schemas only, the figures are those of these
+  schemas.
   - `mariadb_index_usage_rows_read_total{schema,table,index}`: rows read through the
     index, for the 20 most-read.
   - `mariadb_index_usage_unused_indexes`: indexes without a read. Counted are
