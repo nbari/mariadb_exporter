@@ -20,17 +20,35 @@ use url::Url;
 /// Global holder for excluded databases, set once at startup via CLI/env.
 static EXCLUDED: OnceCell<Arc<[String]>> = OnceCell::new();
 
-/// Parsed base connect options derived from the provided DSN (set once).
-static BASE_OPTS: OnceCell<MySqlConnectOptions> = OnceCell::new();
-
-/// Default database name parsed from DSN.
-static DEFAULT_DB: OnceCell<String> = OnceCell::new();
+/// The base connect options parsed from the DSN, and the DSN's default database.
+///
+/// One value, set once: a reader finds both or neither, and of two callers that arrive
+/// together with different DSNs one sets both. As two cells, one caller could set the
+/// default database and the other the options, and `open_db_connection` then compared
+/// against the wrong database.
+static BASE: OnceCell<(MySqlConnectOptions, String)> = OnceCell::new();
 
 /// `MariaDB` version number (e.g., `100_400` for v10.4).
 static MARIADB_VERSION: OnceCell<ArcSwap<i32>> = OnceCell::new();
 
-/// Thread ids of the sessions the exporter's pool opened, newest last.
-static OWN_SESSIONS: Mutex<VecDeque<u64>> = Mutex::new(VecDeque::new());
+/// The sessions the exporter's pool opened, on the server run they were opened in.
+#[derive(Debug)]
+struct OwnSessions {
+    /// When the server started, on its own clock, as the newest session read it.
+    server_started: Option<i64>,
+    /// Thread ids, newest last.
+    thread_ids: VecDeque<u64>,
+}
+
+static OWN_SESSIONS: Mutex<OwnSessions> = Mutex::new(OwnSessions {
+    server_started: None,
+    thread_ids: VecDeque::new(),
+});
+
+/// Two readings of one server's start differ by no more than this many seconds. The
+/// server derives its uptime from its start and the time of the statement, so they are
+/// equal on the versions measured; the allowance is for a version that rounds.
+const SAME_SERVER_RUN: i64 = 2;
 
 /// How many of the exporter's own thread ids are remembered.
 ///
@@ -317,15 +335,37 @@ pub fn is_database_excluded(datname: &str) -> bool {
 /// Remember the thread id of a session the exporter opened, so that a collector describing
 /// the server's sessions can leave the exporter's own out. Only the newest
 /// [`OWN_SESSIONS_KEPT`] are kept.
-pub fn note_own_session(thread_id: u64) {
+///
+/// `server_started` is when the session's server started, in seconds on the server's
+/// clock. A server gives out its thread ids from the beginning again after a restart
+/// (measured: 5 to 10 before one, 4, 5, 6 after it), so the ids of the run before then
+/// name other clients' sessions, and those would be missing from every count for as long
+/// as they stay connected. A session of a server that started at another time therefore
+/// empties the list first. Within one run an id is not given out twice, so the id of a
+/// session that has ended names nobody.
+///
+/// The list is one per process, as the exporter's pool is. Pools on different servers in
+/// one process empty each other's ids, and their sessions are then counted.
+pub fn note_own_session(thread_id: u64, server_started: i64) {
     let mut sessions = OWN_SESSIONS.lock().unwrap_or_else(PoisonError::into_inner);
-    if sessions.contains(&thread_id) {
+    remember_session(&mut sessions, thread_id, server_started);
+}
+
+fn remember_session(sessions: &mut OwnSessions, thread_id: u64, server_started: i64) {
+    let same_run = sessions
+        .server_started
+        .is_none_or(|known| known.abs_diff(server_started) <= SAME_SERVER_RUN.unsigned_abs());
+    if !same_run {
+        sessions.thread_ids.clear();
+    }
+    sessions.server_started = Some(server_started);
+    if sessions.thread_ids.contains(&thread_id) {
         return;
     }
-    if sessions.len() >= OWN_SESSIONS_KEPT {
-        sessions.pop_front();
+    if sessions.thread_ids.len() >= OWN_SESSIONS_KEPT {
+        sessions.thread_ids.pop_front();
     }
-    sessions.push_back(thread_id);
+    sessions.thread_ids.push_back(thread_id);
 }
 
 /// The thread ids remembered by [`note_own_session`], oldest first.
@@ -334,6 +374,7 @@ pub fn own_sessions() -> Vec<u64> {
     OWN_SESSIONS
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
+        .thread_ids
         .iter()
         .copied()
         .collect()
@@ -427,15 +468,12 @@ fn parse_database_from_dsn(dsn: &SecretString) -> Option<String> {
 ///
 /// Returns an error if DSN parsing fails
 pub fn set_base_connect_options_from_dsn(dsn: &SecretString) -> Result<()> {
-    if BASE_OPTS.get().is_none() {
+    if BASE.get().is_none() {
         let opts = MySqlConnectOptions::from_str(dsn.expose_secret())?;
-        // The default database first: a caller that finds the options set skips this
-        // block, and must find the default database with them. Set the other way round,
-        // `open_db_connection` could run in between and open the default database, which
-        // it is there to refuse.
         let dbname = parse_database_from_dsn(dsn).unwrap_or_else(|| "mysql".to_string());
-        let _ = DEFAULT_DB.set(dbname);
-        let _ = BASE_OPTS.set(opts);
+        // The first pair stays. A caller that arrived at the same time with another DSN
+        // changes nothing, not even half of it.
+        let _ = BASE.set((opts, dbname));
     }
 
     Ok(())
@@ -444,7 +482,7 @@ pub fn set_base_connect_options_from_dsn(dsn: &SecretString) -> Result<()> {
 /// Returns the default database name derived from the DSN, if available.
 #[inline]
 pub fn get_default_database() -> Option<&'static str> {
-    DEFAULT_DB.get().map(std::string::String::as_str)
+    BASE.get().map(|(_, dbname)| dbname.as_str())
 }
 
 /// Build connect options for a specific database name based on the base DSN.
@@ -453,10 +491,10 @@ pub fn get_default_database() -> Option<&'static str> {
 ///
 /// Returns an error if base options are not initialized
 pub fn connect_options_for_db(datname: &str) -> Result<MySqlConnectOptions> {
-    let base = BASE_OPTS.get().cloned().ok_or_else(|| {
+    let (base, _) = BASE.get().ok_or_else(|| {
         anyhow!("BASE_OPTS not set; call set_base_connect_options_from_dsn() at startup")
     })?;
-    Ok(base.database(datname))
+    Ok(base.clone().database(datname))
 }
 
 /// Open a fresh connection to the specified non-default database.
@@ -494,6 +532,52 @@ pub async fn open_db_connection(datname: &str) -> Result<MySqlConnection> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn no_sessions() -> OwnSessions {
+        OwnSessions {
+            server_started: None,
+            thread_ids: VecDeque::new(),
+        }
+    }
+
+    #[test]
+    fn sessions_of_one_server_run_are_remembered_once_each() {
+        let mut sessions = no_sessions();
+        for thread_id in [5, 6, 6, 7] {
+            remember_session(&mut sessions, thread_id, 1_797_542_054);
+        }
+        // The same start, read a second apart by a version that rounds.
+        remember_session(&mut sessions, 8, 1_797_542_055);
+        assert_eq!(sessions.thread_ids, [5, 6, 7, 8]);
+    }
+
+    /// Measured on 11.4: thread ids 5 to 10 before a restart, 4, 5 and 6 after it. The
+    /// ids 5 and 6 of the first run are other clients' sessions in the second.
+    #[test]
+    fn a_restarted_server_gets_its_thread_ids_forgotten() {
+        let mut sessions = no_sessions();
+        for thread_id in [5, 6, 7] {
+            remember_session(&mut sessions, thread_id, 1_797_542_000);
+        }
+        remember_session(&mut sessions, 41, 1_797_542_054);
+        assert_eq!(sessions.thread_ids, [41]);
+
+        // Also when the clock of the server went back between the two runs.
+        remember_session(&mut sessions, 4, 1_797_541_000);
+        assert_eq!(sessions.thread_ids, [4]);
+    }
+
+    #[test]
+    fn only_the_newest_sessions_are_kept() {
+        let mut sessions = no_sessions();
+        let kept = u64::try_from(OWN_SESSIONS_KEPT).unwrap_or(u64::MAX);
+        for thread_id in 1..=kept + 3 {
+            remember_session(&mut sessions, thread_id, 1_797_542_054);
+        }
+        assert_eq!(sessions.thread_ids.len(), OWN_SESSIONS_KEPT);
+        assert_eq!(sessions.thread_ids.front(), Some(&4));
+        assert_eq!(sessions.thread_ids.back(), Some(&(kept + 3)));
+    }
 
     #[test]
     fn test_set_and_get_exclusions() {

@@ -241,17 +241,24 @@ mariadb_exporter \
     most sessions. Replication threads and the event scheduler are counted by command
     only.
   - `mariadb_info_schema_processlist_longest_statement_seconds`: `0` when no client
-    statement is running. Idle sessions, server threads and `Binlog Dump` do not count.
+    statement is running. It is the time since the statement began, the time it has
+    waited for locks included. Only sessions that run something count (`Query`,
+    `Execute`, `Prepare`, `Fetch`, ...): idle sessions, server threads, replicas being
+    sent the binary log and connections that have not logged in do not.
   - `mariadb_info_schema_innodb_trx_transactions{state}` (`running`, `lock_wait`,
     `rolling_back`, `committing`): a session waiting for a row lock shows here as
     `lock_wait`; its process-list state says nothing of it.
   - `mariadb_info_schema_innodb_trx_oldest_transaction_seconds` (`0` when none is open),
     `mariadb_info_schema_innodb_trx_transactions_older_than{seconds="60"|"300"|"3600"}`
     and `mariadb_info_schema_innodb_trx_idle_sessions` (idle inside a transaction).
+    The server gives a transaction's start as a time of day in its own time zone. Where
+    that zone has daylight saving, a transaction begun in the hour before clocks go back
+    reads up to an hour too young; a server that runs in UTC is not affected.
   - A transaction is listed from its first read or write of an InnoDB table: a session
     that has only run `START TRANSACTION`, or has touched other engines only, does not
     count as inside a transaction.
-  - The exporter's own sessions are left out.
+  - The exporter's own sessions are left out, by the thread ids its pool was given
+    since the server last started.
   - Example alerts: `mariadb_info_schema_innodb_trx_oldest_transaction_seconds > 600`,
     `sum(mariadb_info_schema_processlist_sessions{state="waiting_for_metadata_lock"}) > 5`.
 - `locks`, `metadata` – Require `performance_schema` enabled

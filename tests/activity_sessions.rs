@@ -7,12 +7,16 @@
 //!
 //! This is a test binary of its own because it counts sessions: the tests of a binary run
 //! at the same time, and each opens and closes sessions of its own.
+//!
+//! The second test is about time: it asks a server of its own, in a time zone with
+//! daylight saving, how old a transaction is across a change of the clocks. It opens no
+//! session on the shared server.
 
 mod common;
 
 use anyhow::{Context as _, Result};
 use mariadb_exporter::collectors::Collector;
-use mariadb_exporter::collectors::activity::ActivityCollector;
+use mariadb_exporter::collectors::activity::{ActivityCollector, transaction_age_sql};
 use prometheus::Registry;
 use secrecy::SecretString;
 use sqlx::mysql::{MySqlConnectOptions, MySqlConnection, MySqlPoolOptions};
@@ -411,4 +415,102 @@ async fn test_activity_collector_describes_sessions_in_known_states() -> Result<
         }
         (checked, dropped) => checked.and(dropped),
     }
+}
+
+/// A transaction's start as the server reports it (a time of day in `America/New_York`),
+/// the moment it is looked at (seconds since the epoch), and its age then.
+const AGES_ACROSS_CLOCK_CHANGES: [(&str, &str, i64, i64); 5] = [
+    (
+        "an ordinary day: 12:00 seen at 12:05",
+        "2026-07-01 12:00:00",
+        1_782_921_900,
+        300,
+    ),
+    (
+        "clocks go back: 00:30 seen at 03:30, four hours later",
+        "2026-11-01 00:30:00",
+        1_793_521_800,
+        14_400,
+    ),
+    (
+        "clocks go forward: 01:30 seen at 03:30, one hour later",
+        "2026-03-08 01:30:00",
+        1_772_955_000,
+        3_600,
+    ),
+    // The error that is left, and documented: the hour from 01:00 happens twice that
+    // night, and the server does not say which of the two a start belongs to. It is taken
+    // for the second. A transaction of the first then reads an hour too young...
+    (
+        "the repeated hour: the first 01:30 seen at the second 01:40, 70 minutes later",
+        "2026-11-01 01:30:00",
+        1_793_515_200,
+        600,
+    ),
+    // ...and until the second 01:30 its start seems to lie ahead. Never a negative age.
+    (
+        "the repeated hour: the first 01:30 seen at the second 01:10, 40 minutes later",
+        "2026-11-01 01:30:00",
+        1_793_513_400,
+        0,
+    ),
+];
+
+async fn ages_across_clock_changes(conn: &mut MySqlConnection) -> Result<()> {
+    // The server's zone must be the one the cases are written for: four hours behind UTC
+    // in summer, five in winter.
+    let offsets = sqlx::query_as::<_, (i64, i64)>(
+        "SELECT TIMESTAMPDIFF(HOUR, CONVERT_TZ('2026-07-01 12:00:00', 'SYSTEM', '+00:00'),
+                              '2026-07-01 12:00:00'),
+                TIMESTAMPDIFF(HOUR, CONVERT_TZ('2026-12-01 12:00:00', 'SYSTEM', '+00:00'),
+                              '2026-12-01 12:00:00')",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    anyhow::ensure!(
+        offsets == (-4, -5),
+        "the server is not in America/New_York: its offsets are {offsets:?}"
+    );
+
+    // A session in yet another zone, as in the first test: it must change nothing.
+    sqlx::raw_sql("SET time_zone = '+09:00'")
+        .execute(&mut *conn)
+        .await?;
+    for (what, started, seen_at, expected) in AGES_ACROSS_CLOCK_CHANGES {
+        // `SET timestamp` is the session's clock: `UTC_TIMESTAMP()` and `NOW()` follow it.
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("SET timestamp = {seen_at}")))
+            .execute(&mut *conn)
+            .await?;
+        let age = transaction_age_sql(&format!("'{started}'"));
+        let seconds = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(format!(
+            "SELECT CAST({age} AS SIGNED)"
+        )))
+        .fetch_one(&mut *conn)
+        .await?;
+        anyhow::ensure!(
+            seconds == expected,
+            "{what}: the age reads {seconds} s, not {expected} s"
+        );
+    }
+    Ok(())
+}
+
+/// `INNODB_TRX.trx_started` is a time of day in the server's time zone. Where that zone
+/// has daylight saving, the difference between two times of day is not the time that
+/// passed between them.
+#[tokio::test]
+async fn transaction_age_is_the_time_that_passed_across_a_change_of_the_clocks() -> Result<()> {
+    let test = "transaction_age_is_the_time_that_passed_across_a_change_of_the_clocks";
+    let Some(runtime) = common::containers::Runtime::for_test(test)? else {
+        return Ok(());
+    };
+    let server = runtime
+        .start("11.8", &["--env", "TZ=America/New_York"], &["mariadbd"])
+        .await?;
+    let pool = server.pool("mysql").await?;
+    let mut conn = pool.acquire().await?;
+    let checked = ages_across_clock_changes(&mut conn).await;
+    drop(conn);
+    pool.close().await;
+    checked
 }

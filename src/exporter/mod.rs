@@ -284,15 +284,28 @@ async fn apply_session_bounds(conn: &mut sqlx::MySqlConnection, scrape_timeout: 
 /// Never fails the connection: without the id the session is counted like any other.
 async fn note_session(conn: &mut sqlx::MySqlConnection) {
     // Sent as text: one round trip, and no prepared statement left on the session.
-    let thread_id = match sqlx::raw_sql("SELECT CAST(CONNECTION_ID() AS UNSIGNED)")
-        .fetch_one(&mut *conn)
-        .await
+    //
+    // With the id goes the time the server started: thread ids begin again after a
+    // restart, and the ids of the run before must not be taken for the exporter's. The
+    // server's uptime is the time of the statement minus its start, so the difference is
+    // that start, whatever either clock did in between.
+    let session = match sqlx::raw_sql(
+        "SELECT CAST(CONNECTION_ID() AS UNSIGNED),
+                CAST(UNIX_TIMESTAMP() - VARIABLE_VALUE AS SIGNED)
+         FROM information_schema.GLOBAL_STATUS
+         WHERE VARIABLE_NAME = 'UPTIME'",
+    )
+    .fetch_one(&mut *conn)
+    .await
     {
-        Ok(row) => sqlx::Row::try_get::<u64, _>(&row, 0),
+        Ok(row) => sqlx::Row::try_get::<u64, _>(&row, 0)
+            .and_then(|thread_id| Ok((thread_id, sqlx::Row::try_get::<i64, _>(&row, 1)?))),
         Err(e) => Err(e),
     };
-    match thread_id {
-        Ok(thread_id) => crate::collectors::util::note_own_session(thread_id),
+    match session {
+        Ok((thread_id, server_started)) => {
+            crate::collectors::util::note_own_session(thread_id, server_started);
+        }
         Err(e) => debug!(error = %e, "could not read the session's thread id"),
     }
 }

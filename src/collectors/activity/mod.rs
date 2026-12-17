@@ -28,9 +28,32 @@ const TRANSACTION_STATES: [(&str, &str); 4] = [
 /// counted by command, but they are neither an account's sessions nor client statements.
 const SYSTEM_USERS: [&str; 2] = ["system user", "event_scheduler"];
 
-/// Commands whose time is not the run time of a statement: an idle session, a background
-/// thread, and a replica that is being sent the binary log for as long as it is connected.
-const NOT_A_STATEMENT: [&str; 3] = ["Sleep", "Daemon", "Binlog Dump"];
+/// The commands by which a client has the server do something, and whose time is
+/// therefore how long that has taken.
+///
+/// Named one by one, because the other commands are not a short list of exceptions: an
+/// idle session (`Sleep`), background threads (`Daemon`), a replica that is being sent the
+/// binary log for as long as it is connected (`Binlog Dump`) or is registering
+/// (`Register Slave`), and a connection that has not logged in yet (`Connect`, measured: a
+/// TCP connection that never answers the handshake shows as `Connect` with a growing
+/// time).
+const STATEMENT_COMMANDS: [&str; 15] = [
+    "Query",
+    "Execute",
+    "Bulk_execute",
+    "Prepare",
+    "Fetch",
+    "Long Data",
+    "Field List",
+    "Init DB",
+    "Create DB",
+    "Drop DB",
+    "Refresh",
+    "Shutdown",
+    "Kill",
+    "Change user",
+    "Reset connection",
+];
 
 const SESSIONS: &str = "mariadb_info_schema_processlist_sessions";
 const SESSIONS_BY_USER: &str = "mariadb_info_schema_processlist_sessions_by_user";
@@ -234,7 +257,7 @@ impl ActivityCollector {
             }
             let of_user = by_user.entry(user.as_str()).or_default();
             *of_user = of_user.saturating_add(*sessions);
-            if !NOT_A_STATEMENT.contains(&command.as_str()) {
+            if STATEMENT_COMMANDS.contains(&command.as_str()) {
                 longest = longest.max(*seconds);
             }
         }
@@ -355,12 +378,33 @@ async fn read_sessions(
         .await
 }
 
+/// SQL for the age in seconds of a transaction that started at `started`, a time of day
+/// in the server's system time zone, which is what `INNODB_TRX.trx_started` is whatever
+/// the session's time zone.
+///
+/// Both ends are taken to UTC before they are compared. Compared with `NOW()`, a session
+/// nine hours ahead read nine hours too many. Compared as times of day in the system
+/// time zone, a transaction open while the clocks changed read an hour too few or too
+/// many for as long as it lived (measured in `America/New_York`: 10800 for four hours
+/// across the change in autumn, 7200 for one hour across the one in spring).
+///
+/// One error is left, because the server gives the start without its offset: a
+/// transaction begun in the hour before clocks go back is taken to have begun in the
+/// hour after, the same times of day, and reads up to an hour too young. Its age is never
+/// negative. A server whose time zone has no daylight saving is not affected.
+#[must_use]
+pub fn transaction_age_sql(started: &str) -> String {
+    format!(
+        "GREATEST(TIMESTAMPDIFF(SECOND, CONVERT_TZ({started}, 'SYSTEM', '+00:00'), \
+         UTC_TIMESTAMP()), 0)"
+    )
+}
+
 /// Open transactions grouped by state.
 ///
-/// `trx_started` is in the server's system time zone whatever the session's is, so `NOW()`
-/// is converted to it before the two are compared: with a session nine hours ahead the
-/// plain difference read nine hours too many. A transaction whose start the server does
-/// not know (recovered after a restart) is counted, without an age.
+/// Should the server report a start that cannot be converted (`trx_started` is not
+/// nullable, and only a zero date converts to `NULL`), the transaction is counted, without
+/// an age.
 async fn read_transactions(
     conn: &mut sqlx::MySqlConnection,
     own: &str,
@@ -371,6 +415,7 @@ async fn read_transactions(
         format!(" AND trx_mysql_thread_id{own}")
     };
     let [age_a, age_b, age_c] = TRANSACTION_AGES;
+    let age = transaction_age_sql("trx_started");
     let query = format!(
         "SELECT t.trx_state,
                 CAST(COUNT(*) AS SIGNED),
@@ -379,9 +424,7 @@ async fn read_transactions(
                 CAST(COALESCE(SUM(t.age > {age_b}), 0) AS SIGNED),
                 CAST(COALESCE(SUM(t.age > {age_c}), 0) AS SIGNED),
                 CAST(COALESCE(SUM(p.COMMAND = 'Sleep'), 0) AS SIGNED)
-         FROM (SELECT trx_state, trx_mysql_thread_id,
-                      TIMESTAMPDIFF(SECOND, trx_started,
-                                    CONVERT_TZ(NOW(), @@session.time_zone, 'SYSTEM')) AS age
+         FROM (SELECT trx_state, trx_mysql_thread_id, {age} AS age
                FROM information_schema.INNODB_TRX
                WHERE trx_mysql_thread_id <> CONNECTION_ID(){others}) t
          LEFT JOIN information_schema.PROCESSLIST p ON p.ID = t.trx_mysql_thread_id
@@ -560,6 +603,38 @@ mod tests {
         // None of the three long times is a statement's.
         let longest = collector.longest_statement.with_label_values(&NO_LABELS).get();
         assert!((longest - 1.5).abs() < f64::EPSILON, "{longest}");
+    }
+
+    /// Measured: a TCP connection that never answers the handshake is listed as
+    /// `unauthenticated user`, `Connect`, with a time that grows until the server gives
+    /// up on it.
+    #[test]
+    fn a_connection_that_is_not_a_statement_has_no_run_time() {
+        let collector = ActivityCollector::new();
+        collector.publish_sessions(&[
+            session("unauthenticated user", "Connect", "Reading from net", 1, 9.0),
+            session("repl", "Register Slave", "", 1, 40.0),
+            session("app", "Quit", "", 1, 30.0),
+            session("app", "A command of a later version", "", 1, 500.0),
+            session("app", "Execute", "Updating", 1, 2.5),
+            session("app", "Fetch", "", 1, 0.5),
+        ]);
+
+        // Sessions all the same.
+        assert_eq!(sessions_in(&collector, "Connect", "other"), 1);
+        assert_eq!(collector.sessions_by_user.with_label_values(&["app"]).get(), 4);
+        let longest = collector.longest_statement.with_label_values(&NO_LABELS).get();
+        assert!((longest - 2.5).abs() < f64::EPSILON, "{longest}");
+    }
+
+    #[test]
+    fn every_statement_command_counts_as_one() {
+        for command in STATEMENT_COMMANDS {
+            let collector = ActivityCollector::new();
+            collector.publish_sessions(&[session("app", command, "", 1, 12.0)]);
+            let longest = collector.longest_statement.with_label_values(&NO_LABELS).get();
+            assert!((longest - 12.0).abs() < f64::EPSILON, "{command}: {longest}");
+        }
     }
 
     #[test]
