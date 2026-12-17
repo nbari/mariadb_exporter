@@ -70,7 +70,9 @@ EXPOSE 9306
 
 # Note: No built-in HEALTHCHECK in distroless images (no shell/wget/curl)
 # Use external health checks instead:
-# - Kubernetes: livenessProbe/readinessProbe with httpGet on /health
+# - Kubernetes: livenessProbe with httpGet on /livez (does not touch MariaDB),
+#   readinessProbe with httpGet on /health (checks MariaDB). Do not use /health for
+#   liveness: it answers 503 while the database is down and the pod would be restarted.
 # - Docker Compose: healthcheck with wget/curl from host
 # - Prometheus: Scraping /metrics already monitors availability
 

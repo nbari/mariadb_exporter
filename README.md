@@ -316,6 +316,82 @@ On normal shutdown (SIGINT or SIGTERM on Unix), the exporter drains its HTTP ser
 then waits up to two seconds for the shared MariaDB pool to close gracefully, including
 TLS shutdown. Exceeding that pool-close limit returns an error and a nonzero exit status.
 
+## Health endpoints and Kubernetes probes
+
+| Endpoint | Checks | Answers |
+| --- | --- | --- |
+| `/livez` | The HTTP server and the runtime respond. It does not connect to MariaDB. | `200` |
+| `/health` | The above, plus a connection to MariaDB and a ping. | `200`, or `503` when MariaDB cannot be reached |
+
+Both answer `GET` with a small JSON body (name, version, commit; `/health` adds
+`database`), and `HEAD` and `OPTIONS` without one. While MariaDB is down, `/health` waits
+up to two seconds for a connection before it answers `503`.
+
+Use `/livez` for a liveness probe and `/health` for a readiness probe. A liveness probe on
+`/health` restarts the exporter during every database outage, and a restart cannot repair
+the database. It also loses the signal of the outage: the running exporter keeps answering
+`/metrics` with `mariadb_up 0`, a restarting one fails the scrape itself. Do not probe
+`/metrics` either; every probe would run a full scrape, and a probe that arrives during
+Prometheus's scrape is refused with `503`.
+
+The image is distroless and has no shell, so `exec` probes cannot be used. A minimal
+Deployment with both probes, a non-root user and a read-only root filesystem:
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mariadb-exporter
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: mariadb-exporter
+  template:
+    metadata:
+      labels:
+        app: mariadb-exporter
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: mariadb-exporter
+          image: ghcr.io/nbari/mariadb_exporter:latest
+          env:
+            - name: MARIADB_EXPORTER_DSN
+              valueFrom:
+                secretKeyRef:
+                  name: mariadb-exporter
+                  key: dsn
+          ports:
+            - name: metrics
+              containerPort: 9306
+          livenessProbe:
+            httpGet:
+              path: /livez
+              port: metrics
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: metrics
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+```
+
+While MariaDB is down the pod is not ready, and the exporter should still be scraped so
+that `mariadb_up 0` is recorded. Let Prometheus scrape the pod's own address: its
+Kubernetes service discovery also lists targets that are not ready and only labels them
+(`__meta_kubernetes_pod_ready` with `role: pod`, `__meta_kubernetes_endpoint_ready` with
+`role: endpoints`, `__meta_kubernetes_endpointslice_endpoint_conditions_ready` with
+`role: endpointslice`), so check that your relabeling does not drop them. A scrape sent
+to the Service's cluster IP does not reach a pod that is not ready, unless the Service
+sets `publishNotReadyAddresses`.
+
 ## Project layout
 
 ```

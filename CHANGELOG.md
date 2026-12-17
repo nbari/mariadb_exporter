@@ -11,6 +11,19 @@ workflow writes them from the commit subjects since the previous release, so the
 match what shipped (see [RELEASING.md](RELEASING.md)). This file records pending changes
 and release history through 0.12.0.
 
+## Unreleased
+
+### Added
+
+- Add `/livez`, a liveness endpoint that answers `200` without connecting to MariaDB.
+  `/health` still checks the database and is the readiness endpoint; a Kubernetes
+  liveness probe on it restarted the exporter during every database outage. The README
+  has a Deployment example with both probes.
+
+### Fixed
+
+- `/health` now sends `Content-Type: application/json` with its JSON body.
+
 ## [0.12.1]
 
 ### Fixed

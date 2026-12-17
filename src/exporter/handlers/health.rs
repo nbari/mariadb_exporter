@@ -2,7 +2,7 @@ use crate::exporter::GIT_COMMIT_HASH;
 use axum::{
     body::Body,
     extract::Extension,
-    http::{HeaderMap, HeaderValue, Method, StatusCode},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header::CONTENT_TYPE},
     response::{IntoResponse, Json},
 };
 use serde::{Deserialize, Serialize};
@@ -17,6 +17,15 @@ pub struct Health {
     name: String,
     version: String,
     database: String,
+}
+
+/// Body of `/livez`: the process identity, without any database state.
+#[derive(Serialize, Deserialize, Debug)]
+pub struct Live {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    commit: Option<String>,
+    name: String,
+    version: String,
 }
 
 // Check database health
@@ -67,16 +76,20 @@ fn create_response_body(method: &Method, health: &Health) -> Body {
 
 // Create X-App header
 fn create_app_headers(health: &Health) -> HeaderMap {
-    let short_hash = health
-        .commit
-        .as_deref()
+    app_headers(&health.name, &health.version, health.commit.as_deref())
+}
+
+// X-App header shared by /health and /livez
+fn app_headers(name: &str, version: &str, commit: Option<&str>) -> HeaderMap {
+    let short_hash = commit
         .filter(|s| s.len() > 7)
-        .map_or("", |s| &s[0..7]);
+        .and_then(|s| s.get(0..7))
+        .unwrap_or("");
 
     let header_value = if short_hash.is_empty() {
-        format!("{}:{}", health.name, health.version)
+        format!("{name}:{version}")
     } else {
-        format!("{}:{}:{}", health.name, health.version, short_hash)
+        format!("{name}:{version}:{short_hash}")
     };
 
     match header_value.parse::<HeaderValue>() {
@@ -93,13 +106,21 @@ fn create_app_headers(health: &Health) -> HeaderMap {
     }
 }
 
+// GET answers carry a JSON body; the other methods have none to describe
+fn describe_body(method: &Method, mut headers: HeaderMap) -> HeaderMap {
+    if *method == Method::GET {
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    }
+    headers
+}
+
 // Main axum handler for health
 #[instrument(skip(pool), fields(http.route="/health"))]
 pub async fn health(method: Method, pool: Extension<MySqlPool>) -> impl IntoResponse {
     let db_result = check_database_health(&pool.0).await;
     let health = create_health_response(db_result);
     let body = create_response_body(&method, &health);
-    let headers = create_app_headers(&health);
+    let headers = describe_body(&method, create_app_headers(&health));
 
     match db_result {
         Ok(()) => {
@@ -113,10 +134,81 @@ pub async fn health(method: Method, pool: Extension<MySqlPool>) -> impl IntoResp
     }
 }
 
+/// Axum handler for `/livez`.
+///
+/// Answers `200` whenever the HTTP server and the runtime respond. It takes no pool and
+/// runs no query on purpose: a liveness probe must not fail because `MariaDB` is down, or
+/// the orchestrator restarts the exporter during every database outage and `/metrics`
+/// stops reporting `mariadb_up 0`. `/health` is the endpoint that checks the database.
+#[instrument(fields(http.route="/livez"))]
+pub async fn live(method: Method) -> impl IntoResponse {
+    let live = Live {
+        commit: GIT_COMMIT_HASH.map(std::string::ToString::to_string),
+        name: env!("CARGO_PKG_NAME").to_string(),
+        version: env!("CARGO_PKG_VERSION").to_string(),
+    };
+    let headers = describe_body(
+        &method,
+        app_headers(&live.name, &live.version, live.commit.as_deref()),
+    );
+    let body = if method == Method::GET {
+        Json(&live).into_response().into_body()
+    } else {
+        Body::empty()
+    };
+
+    (StatusCode::OK, headers, body)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use axum::http::Method;
+
+    #[tokio::test]
+    async fn live_answers_ok_without_a_pool() {
+        let response = live(Method::GET).await.into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(response.headers().contains_key("X-App"));
+        assert_eq!(
+            response
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok()),
+            Some("application/json")
+        );
+
+        // No body, so nothing to describe.
+        let response = live(Method::OPTIONS).await.into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(!response.headers().contains_key(CONTENT_TYPE));
+    }
+
+    #[test]
+    fn live_body_has_no_database_field() -> serde_json::Result<()> {
+        let live = Live {
+            commit: None,
+            name: "test_app".to_string(),
+            version: "1.0.0".to_string(),
+        };
+
+        let json = serde_json::to_value(&live)?;
+        assert_eq!(
+            json,
+            serde_json::json!({"name": "test_app", "version": "1.0.0"})
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn app_header_does_not_split_a_multibyte_commit() {
+        // Seven bytes end inside the second character; no hash is better than a panic.
+        let headers = app_headers("app", "1.0.0", Some("abcdefé-more"));
+        assert_eq!(
+            headers.get("X-App").and_then(|value| value.to_str().ok()),
+            Some("app:1.0.0")
+        );
+    }
 
     #[test]
     #[allow(clippy::unwrap_used)]

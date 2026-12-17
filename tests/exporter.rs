@@ -127,9 +127,119 @@ async fn test_exporter_health_endpoint() -> Result<()> {
         .await?;
 
     assert_eq!(response.status(), 200);
+    assert_eq!(
+        response
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok()),
+        Some("application/json")
+    );
+    let body: serde_json::Value = response.json().await?;
+    assert_eq!(body["database"], "ok");
 
     handle.abort();
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_exporter_livez_endpoint() -> Result<()> {
+    let (port, handle) = common::start_exporter_with_retry(
+        SecretString::from(common::get_test_dsn()),
+        CollectorConfig::new().with_enabled(&["default".to_string()]),
+    )
+    .await?;
+
+    let client = reqwest::Client::new();
+    let url = format!("{}/livez", common::get_test_url(port));
+    let response = client.get(&url).send().await?;
+
+    assert_eq!(response.status(), 200);
+    let x_app = response
+        .headers()
+        .get("X-App")
+        .expect("X-App header should be present")
+        .to_str()?
+        .to_string();
+    assert!(x_app.contains(env!("CARGO_PKG_NAME")));
+    assert_eq!(
+        response
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok()),
+        Some("application/json")
+    );
+
+    let body: serde_json::Value = response.json().await?;
+    assert_eq!(body["name"], env!("CARGO_PKG_NAME"));
+    assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
+    assert!(
+        body.get("database").is_none(),
+        "/livez must not report database state: {body}"
+    );
+
+    for method in [reqwest::Method::HEAD, reqwest::Method::OPTIONS] {
+        let response = client.request(method.clone(), &url).send().await?;
+        assert_eq!(response.status(), 200, "{method} /livez");
+        assert!(response.text().await?.is_empty(), "{method} has no body");
+    }
+
+    handle.abort();
+
+    Ok(())
+}
+
+/// `/livez` must answer without the database.
+///
+/// Router-level (no socket): the pool points at a server that accepts the TCP connection
+/// and never completes the `MariaDB` handshake, so anything that waits for a connection
+/// hangs until the pool gives up. `/livez` answers at once and leaves the pool without a
+/// connection attempt; `/health`, which does ask the database, answers 503.
+#[tokio::test]
+async fn livez_is_answered_without_a_database_connection() -> Result<()> {
+    use axum::{body::Body, http::Request};
+    use mariadb_exporter::{collectors::registry::CollectorRegistry, exporter::build_router};
+    use sqlx::mysql::MySqlPoolOptions;
+    use std::time::Duration;
+    use tokio::net::TcpListener;
+    use tower::ServiceExt as _;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let stalled_addr = listener.local_addr()?;
+    let stalled_server = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = listener.accept().await {
+            held.push(stream);
+        }
+    });
+
+    let pool = MySqlPoolOptions::new()
+        .acquire_timeout(Duration::from_secs(1))
+        .connect_lazy(&format!("mysql://root@{stalled_addr}/mysql"))?;
+    let registry =
+        CollectorRegistry::new(&CollectorConfig::new().with_enabled(&["exporter".to_string()]));
+    let app = build_router(pool.clone(), registry);
+    let probe = |path: &str| {
+        app.clone().oneshot(
+            Request::builder()
+                .uri(path)
+                .body(Body::empty())
+                .expect("a static request always builds"),
+        )
+    };
+
+    let live = tokio::time::timeout(Duration::from_millis(500), probe("/livez")).await??;
+    assert_eq!(live.status().as_u16(), 200);
+    assert_eq!(pool.size(), 0, "/livez must not open a database connection");
+
+    let health = probe("/health").await?;
+    assert_eq!(
+        health.status().as_u16(),
+        503,
+        "/health asks the database, which does not answer"
+    );
+
+    stalled_server.abort();
     Ok(())
 }
 
@@ -309,11 +419,11 @@ async fn metrics_answers_504_when_the_scrape_budget_is_exhausted() -> Result<()>
     Ok(())
 }
 
-/// The scrape budget must not leak into the liveness probe.
+/// The scrape budget must not leak into the health check.
 ///
 /// `/health` does reach the database — it acquires a connection and pings, and answers 503
 /// when the server is down. What it does not do is go through the single-flight scrape gate
-/// or `--scrape.timeout-ms`, so an exhausted scrape budget cannot take liveness down with
+/// or `--scrape.timeout-ms`, so an exhausted scrape budget cannot take readiness down with
 /// it. That independence is what this pins.
 #[tokio::test]
 async fn health_stays_available_while_scrapes_time_out() -> Result<()> {
@@ -528,7 +638,7 @@ async fn concurrent_scrape_answers_503() -> Result<()> {
     Ok(())
 }
 
-/// The scrape gate must not gate the liveness probe.
+/// The scrape gate must not gate the health check.
 ///
 /// Router-level (no socket): `build_router` serves from a healthy pool while a spawned
 /// `collect_all` — driven against a server that never completes the MySQL handshake —

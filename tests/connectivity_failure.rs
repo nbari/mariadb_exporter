@@ -68,6 +68,48 @@ async fn test_exporter_starts_when_db_is_down() -> Result<()> {
     Ok(())
 }
 
+/// The reason `/livez` exists: with `MariaDB` unreachable, `/health` answers 503 and a
+/// liveness probe on it would restart the exporter, which is still able to answer
+/// `/metrics` with `mariadb_up 0`.
+#[tokio::test]
+async fn test_livez_stays_ok_when_db_is_down() -> Result<()> {
+    // Nothing listens on the port that was just released.
+    let unavailable_db_port = common::get_available_port();
+    let dsn = SecretString::from(format!(
+        "mysql://root:root@127.0.0.1:{unavailable_db_port}/mysql"
+    ));
+    let (port, handle) = common::start_exporter_with_retry(
+        dsn,
+        CollectorConfig::new().with_enabled(&["default".to_string(), "exporter".to_string()]),
+    )
+    .await?;
+
+    let client = reqwest::Client::new();
+    let base = common::get_test_url(port);
+
+    let live = client.get(format!("{base}/livez")).send().await?;
+    assert_eq!(live.status(), 200, "liveness must not depend on MariaDB");
+
+    let health = client.get(format!("{base}/health")).send().await?;
+    assert_eq!(health.status(), 503, "readiness reflects the database");
+    let body: serde_json::Value = health.json().await?;
+    assert_eq!(
+        body.get("database").and_then(serde_json::Value::as_str),
+        Some("error")
+    );
+
+    let metrics = client.get(format!("{base}/metrics")).send().await?;
+    assert_eq!(metrics.status(), 200);
+    let body = metrics.text().await?;
+    assert!(
+        body.lines().any(|line| line == "mariadb_up 0"),
+        "the running exporter keeps reporting the outage: {body}"
+    );
+
+    handle.abort();
+    Ok(())
+}
+
 #[tokio::test]
 async fn test_exporter_recovery_when_db_comes_up() -> Result<()> {
     // This is harder to test without a real DB that we can start/stop
