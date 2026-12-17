@@ -17,14 +17,14 @@ use axum::{
     routing::get,
 };
 use secrecy::{ExposeSecret, SecretString};
-use sqlx::mysql::MySqlPoolOptions;
+use sqlx::{Connection as _, mysql::MySqlPoolOptions};
 use std::time::Duration;
 use tokio::net::TcpListener;
 use tower::ServiceBuilder;
 use tower_http::{
     request_id::PropagateRequestIdLayer, set_header::SetRequestHeaderLayer, trace::TraceLayer,
 };
-use tracing::{Span, error, info, info_span, warn};
+use tracing::{Span, debug, error, info, info_span, warn};
 use ulid::Ulid;
 
 const POOL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
@@ -187,11 +187,26 @@ async fn apply_session_bounds(conn: &mut sqlx::MySqlConnection, scrape_timeout: 
     }
 }
 
+/// Reads the server's version once, before the first scrape.
+///
+/// The connection is taken out of the pool for the lookup. Startup gives up on a server
+/// that stopped answering, and the pool pings a connection that was dropped in the middle
+/// of a query before it reuses it: on a silent connection that ping never returns, and it
+/// would keep one of the pool's three slots and make the pool's shutdown time out.
+/// Dropping a detached connection closes its socket and nothing else.
 async fn initialize_version(pool: &sqlx::MySqlPool) -> Result<()> {
-    let version_string: String = sqlx::query_scalar("SELECT VERSION()")
-        .fetch_one(pool)
+    let mut conn = pool
+        .acquire()
         .await
-        .context("Failed to get MariaDB version")?;
+        .context("Failed to get MariaDB version")?
+        .detach();
+    let version_string = sqlx::query_scalar::<_, String>("SELECT VERSION()")
+        .fetch_one(&mut conn)
+        .await;
+    if let Err(error) = conn.close().await {
+        debug!(%error, "closing the startup connection failed");
+    }
+    let version_string = version_string.context("Failed to get MariaDB version")?;
 
     let version_num = parse_mariadb_version(&version_string);
 

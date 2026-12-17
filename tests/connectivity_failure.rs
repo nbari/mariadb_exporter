@@ -3,7 +3,18 @@
 use anyhow::{Context as _, Result};
 use mariadb_exporter::collectors::config::CollectorConfig;
 use secrecy::SecretString;
-use std::time::Duration;
+use sqlx::{
+    Connection as _,
+    mysql::{MySqlConnectOptions, MySqlConnection},
+};
+use std::{
+    str::FromStr as _,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
     net::{TcpListener, TcpSocket, TcpStream},
@@ -11,59 +22,85 @@ use tokio::{
 
 mod common;
 
+/// What the relay saw of the connections whose `VERSION()` query it held.
+#[derive(Default)]
+struct HeldQueries {
+    /// Connections whose query was held.
+    held: AtomicUsize,
+    /// Those that the client closed while its query was still unanswered.
+    closed_by_client: AtomicUsize,
+}
+
 /// Forwards connections to `upstream`, except that a client packet that mentions
 /// `VERSION()` is never delivered: the server completes the handshake and then, as far as
 /// the client can tell, stops answering.
-async fn relay_that_holds_version_queries(upstream: String) -> Result<u16> {
+async fn relay_that_holds_version_queries(upstream: String) -> Result<(u16, Arc<HeldQueries>)> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
-    tokio::spawn(async move {
-        while let Ok((client, _)) = listener.accept().await {
-            let upstream = upstream.clone();
-            tokio::spawn(async move {
-                let Ok(server) = TcpStream::connect(&upstream).await else {
-                    return;
-                };
-                let (mut from_client, mut to_client) = client.into_split();
-                let (mut from_server, mut to_server) = server.into_split();
-                let answers = tokio::spawn(async move {
-                    let _ = tokio::io::copy(&mut from_server, &mut to_client).await;
-                });
-                // A packet is a three-byte length, a sequence number and the payload.
-                loop {
-                    let mut header = [0_u8; 4];
-                    if from_client.read_exact(&mut header).await.is_err() {
-                        break;
-                    }
-                    let [low, middle, high, _sequence] = header;
-                    let length =
-                        usize::from(low) | usize::from(middle) << 8 | usize::from(high) << 16;
-                    let mut payload = vec![0_u8; length];
-                    if from_client.read_exact(&mut payload).await.is_err() {
-                        break;
-                    }
-                    if payload.windows(9).any(|window| window == b"VERSION()") {
-                        // Keep both sockets open and say nothing more.
-                        std::future::pending::<()>().await;
-                    }
-                    if to_server.write_all(&header).await.is_err()
-                        || to_server.write_all(&payload).await.is_err()
-                    {
-                        break;
-                    }
-                }
-                answers.abort();
-            });
+    let seen = Arc::new(HeldQueries::default());
+    tokio::spawn({
+        let seen = Arc::clone(&seen);
+        async move {
+            while let Ok((client, _)) = listener.accept().await {
+                tokio::spawn(relay_one(client, upstream.clone(), Arc::clone(&seen)));
+            }
         }
     });
-    Ok(port)
+    Ok((port, seen))
+}
+
+async fn relay_one(client: TcpStream, upstream: String, seen: Arc<HeldQueries>) {
+    let Ok(server) = TcpStream::connect(&upstream).await else {
+        return;
+    };
+    let (mut from_client, mut to_client) = client.into_split();
+    let (mut from_server, mut to_server) = server.into_split();
+    let answers = tokio::spawn(async move {
+        let _ = tokio::io::copy(&mut from_server, &mut to_client).await;
+    });
+    // A packet is a three-byte length, a sequence number and the payload.
+    loop {
+        let mut header = [0_u8; 4];
+        if from_client.read_exact(&mut header).await.is_err() {
+            break;
+        }
+        let [low, middle, high, _sequence] = header;
+        let length = usize::from(low) | usize::from(middle) << 8 | usize::from(high) << 16;
+        let mut payload = vec![0_u8; length];
+        if from_client.read_exact(&mut payload).await.is_err() {
+            break;
+        }
+        if payload.windows(9).any(|window| window == b"VERSION()") {
+            seen.held.fetch_add(1, Ordering::SeqCst);
+            // Say nothing more, and swallow what the client still sends (a ping, for
+            // example) until it closes the connection.
+            let mut ignored = [0_u8; 512];
+            while matches!(from_client.read(&mut ignored).await, Ok(read) if read > 0) {}
+            seen.closed_by_client.fetch_add(1, Ordering::SeqCst);
+            break;
+        }
+        if to_server.write_all(&header).await.is_err()
+            || to_server.write_all(&payload).await.is_err()
+        {
+            break;
+        }
+    }
+    answers.abort();
 }
 
 /// The address of the test server, and the test DSN sent through `port` on this host
-/// instead, in plain text so the relay can read the packets. `None` when the test server
-/// is reached through a Unix socket.
+/// instead, in plain text so the relay can read the packets (the test account must be
+/// allowed to connect without TLS). `None` when the test DSN uses a Unix socket, which
+/// `SQLx` prefers to the host and the relay cannot forward.
 fn through_relay(port: u16) -> Result<Option<(String, String)>> {
-    let mut dsn = url::Url::parse(&common::get_test_dsn())?;
+    let test_dsn = common::get_test_dsn();
+    if MySqlConnectOptions::from_str(&test_dsn)?
+        .get_socket()
+        .is_some()
+    {
+        return Ok(None);
+    }
+    let mut dsn = url::Url::parse(&test_dsn)?;
     let Some(host) = dsn.host_str().map(str::to_string) else {
         return Ok(None);
     };
@@ -196,27 +233,26 @@ async fn test_livez_stays_ok_when_db_is_down() -> Result<()> {
 /// bound, and the pool's acquire timeout does not cover a query on a connection it
 /// already handed out. Without a bound on that lookup the port never opens, and a
 /// liveness probe on `/livez` restarts the exporter although nothing is wrong with it.
+///
+/// Giving up must also close that connection. Left to the pool, it would be pinged
+/// before reuse, on a server that does not answer, and keep one of the three slots.
 #[tokio::test]
 async fn test_exporter_serves_livez_while_the_startup_query_is_stalled() -> Result<()> {
     let Some((upstream, _)) = through_relay(0)? else {
         eprintln!("skipped: the test DSN uses a Unix socket, which the relay cannot forward");
         return Ok(());
     };
-    let relay_port = relay_that_holds_version_queries(upstream).await?;
+    let (relay_port, seen) = relay_that_holds_version_queries(upstream).await?;
     let (_, dsn) = through_relay(relay_port)?.context("the DSN had a host a moment ago")?;
 
     // The relay really forwards: a query that does not ask for the version is answered.
-    let direct = sqlx::MySqlPool::connect(&dsn).await?;
-    let one: i32 = sqlx::query_scalar("SELECT 1").fetch_one(&direct).await?;
+    let mut direct = MySqlConnection::connect(&dsn).await?;
+    let one: i32 = sqlx::query_scalar("SELECT 1")
+        .fetch_one(&mut direct)
+        .await?;
     assert_eq!(one, 1);
-    // And it really holds the startup query.
-    let version = tokio::time::timeout(
-        Duration::from_millis(500),
-        sqlx::query_scalar::<_, String>("SELECT VERSION()").fetch_one(&direct),
-    )
-    .await;
-    assert!(version.is_err(), "the relay must hold SELECT VERSION()");
-    drop(direct);
+    direct.close().await?;
+    assert_eq!(seen.held.load(Ordering::SeqCst), 0);
 
     let port = common::get_available_port();
     let handle = tokio::spawn({
@@ -238,6 +274,24 @@ async fn test_exporter_serves_livez_while_the_startup_query_is_stalled() -> Resu
     );
     let live = reqwest::get(format!("{}/livez", common::get_test_url(port))).await?;
     assert_eq!(live.status(), 200);
+
+    assert_eq!(
+        seen.held.load(Ordering::SeqCst),
+        1,
+        "the relay must have held the exporter's startup query"
+    );
+    let mut closed = 0;
+    for _ in 0..40 {
+        closed = seen.closed_by_client.load(Ordering::SeqCst);
+        if closed == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        closed, 1,
+        "the exporter must close the connection it gave up on, not leave it to the pool"
+    );
 
     handle.abort();
     Ok(())

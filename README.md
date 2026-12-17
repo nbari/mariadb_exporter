@@ -329,9 +329,9 @@ up to two seconds for a connection before it answers `503`. `/livez` is availabl
 releases after 0.12.1.
 
 Use `/livez` for a liveness probe and `/health` for a readiness probe. A liveness probe on
-`/health` fails for as long as MariaDB is down, so the kubelet restarts the exporter once
-an outage outlasts the probe's failure threshold (30 seconds with the defaults), and a
-restart cannot repair the database. It also loses the signal of the outage: the running
+`/health` fails for as long as MariaDB is down, so the kubelet restarts the exporter's
+container after the probe's failure threshold (three consecutive failures, ten seconds
+apart, by default), and a restart cannot repair the database. It also loses the signal of the outage: the running
 exporter keeps answering `/metrics`, with `mariadb_up 0` while the server cannot be
 reached (see [Scrape outcomes](#scrape-outcomes)); a restarting one fails the scrape
 itself. Do not probe `/metrics` either; every probe would run a full scrape, and a probe
