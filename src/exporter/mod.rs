@@ -155,6 +155,7 @@ pub fn connect_pool_with_lifetime(
         .after_connect(move |conn, _meta| {
             Box::pin(async move {
                 apply_session_bounds(conn, scrape_timeout).await;
+                note_session(conn).await;
                 Ok(())
             })
         })
@@ -274,6 +275,25 @@ async fn apply_session_bounds(conn: &mut sqlx::MySqlConnection, scrape_timeout: 
                 warn!(variable, error = %e, "could not bound exporter queries on the server");
             }
         }
+    }
+}
+
+/// Remembers the thread id of a session the pool opened, so that the `activity` collector
+/// can leave the exporter's own sessions out of what it counts.
+///
+/// Never fails the connection: without the id the session is counted like any other.
+async fn note_session(conn: &mut sqlx::MySqlConnection) {
+    // Sent as text: one round trip, and no prepared statement left on the session.
+    let thread_id = match sqlx::raw_sql("SELECT CAST(CONNECTION_ID() AS UNSIGNED)")
+        .fetch_one(&mut *conn)
+        .await
+    {
+        Ok(row) => sqlx::Row::try_get::<u64, _>(&row, 0),
+        Err(e) => Err(e),
+    };
+    match thread_id {
+        Ok(thread_id) => crate::collectors::util::note_own_session(thread_id),
+        Err(e) => debug!(error = %e, "could not read the session's thread id"),
     }
 }
 

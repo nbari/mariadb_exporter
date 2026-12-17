@@ -84,6 +84,13 @@ mariadb_global_variables_have_ssl	gauge	Server has SSL available (1/0)
 mariadb_global_variables_max_connections	gauge	Maximum number of simultaneous client connections allowed
 mariadb_global_variables_performance_schema	gauge	Performance schema enabled (1/0)
 mariadb_info_schema_auto_increment_used_ratio	gauge	Share of the column type's range that AUTO_INCREMENT has used, for the columns closest to the end; at 1 the next insert fails
+mariadb_info_schema_innodb_trx_idle_sessions	gauge	Sessions that are idle inside an open InnoDB transaction
+mariadb_info_schema_innodb_trx_oldest_transaction_seconds	gauge	Age of the oldest open InnoDB transaction; 0 when none is open
+mariadb_info_schema_innodb_trx_transactions	gauge	Open InnoDB transactions by state
+mariadb_info_schema_innodb_trx_transactions_older_than	gauge	Open InnoDB transactions older than the given number of seconds
+mariadb_info_schema_processlist_longest_statement_seconds	gauge	Run time of the client statement that has run longest; 0 when none is running
+mariadb_info_schema_processlist_sessions	gauge	Sessions by command and state class, without the exporter's own
+mariadb_info_schema_processlist_sessions_by_user	gauge	Sessions of the 20 accounts with the most sessions, without server threads and the exporter's own
 mariadb_info_schema_query_response_time_seconds_bucket	counter	Cumulative counters for query response time histogram buckets
 mariadb_info_schema_query_response_time_seconds_count	counter	Total count of queries tracked
 mariadb_info_schema_query_response_time_seconds_sum	counter	Total sum of query response times in seconds

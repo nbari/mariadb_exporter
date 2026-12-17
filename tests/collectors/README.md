@@ -64,6 +64,13 @@ cargo test --test collectors_tests metadata
 cargo test --test collectors_tests schema
 ```
 
+**Activity collector**
+
+```bash
+cargo test --test collectors_tests activity
+cargo test --test activity_sessions   # sessions in known states; a binary of its own
+```
+
 **Auto-increment collector**
 
 ```bash

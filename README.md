@@ -128,6 +128,7 @@ Collectors are toggled with `--collector.<name>` or `--no-collector.<name>`.
 * `--collector.statements` – Statement digest summaries/top latency from `performance_schema`.
 * `--collector.schema` – Table size, row estimates and allocated-but-unused space (`DATA_FREE`) for the largest 20 non-system tables.
 * `--collector.auto_increment` – How much of its type's range each `AUTO_INCREMENT` column has used, for the 20 columns closest to the end. At `1` the next insert into the table fails.
+* `--collector.activity` – Sessions by command and state, sessions per account (top 20), the longest-running statement, and open InnoDB transactions: by state, the oldest, how many are older than 1, 5 and 60 minutes, and how many sessions sit idle inside one.
 * `--collector.replication` – Replica role/lag/thread status, relay log size/pos, binlog file count, and per-channel replication metrics for multi-source replicas.
 * `--collector.locks` – Metadata/table lock waits from `performance_schema`.
 * `--collector.metadata` – `metadata_lock_info` table counts.
@@ -161,6 +162,7 @@ mariadb_exporter \
   --collector.statements \
   --collector.schema \
   --collector.auto_increment \
+  --collector.activity \
   --collector.replication \
   --collector.locks \
   --collector.metadata \
@@ -183,6 +185,7 @@ mariadb_exporter \
   --collector.statements \
   --collector.schema \
   --collector.auto_increment \
+  --collector.activity \
   --collector.replication \
   --collector.locks \
   --collector.metadata \
@@ -225,6 +228,32 @@ mariadb_exporter \
     A MyISAM or Aria table whose counter restarts per key prefix (the column is not
     first in its key) reads `0` whatever it holds.
   - Example alert: `mariadb_info_schema_auto_increment_used_ratio > 0.8`.
+- `activity` – Reads `information_schema.PROCESSLIST` and `information_schema.INNODB_TRX`,
+  both of which need `PROCESS` (included in recommended setup). Without it the process
+  list holds the account's own sessions only, so the collector publishes nothing then.
+  - `mariadb_info_schema_processlist_sessions{command,state}`: `command` is the server's
+    (`Sleep`, `Query`, `Execute`, ...); `state` is reduced to a fixed set:
+    `waiting_for_metadata_lock`, `waiting_for_table_lock`, `waiting_for_backup_lock`
+    (behind `FLUSH TABLES WITH READ LOCK` or a backup), `waiting_other`, `user_sleep`
+    (`SLEEP()`), `user_lock` (`GET_LOCK()`), `other` (any other state: the session is
+    working) and `none`. The statement text is never read.
+  - `mariadb_info_schema_processlist_sessions_by_user{user}`: the 20 accounts with the
+    most sessions. Replication threads and the event scheduler are counted by command
+    only.
+  - `mariadb_info_schema_processlist_longest_statement_seconds`: `0` when no client
+    statement is running. Idle sessions, server threads and `Binlog Dump` do not count.
+  - `mariadb_info_schema_innodb_trx_transactions{state}` (`running`, `lock_wait`,
+    `rolling_back`, `committing`): a session waiting for a row lock shows here as
+    `lock_wait`; its process-list state says nothing of it.
+  - `mariadb_info_schema_innodb_trx_oldest_transaction_seconds` (`0` when none is open),
+    `mariadb_info_schema_innodb_trx_transactions_older_than{seconds="60"|"300"|"3600"}`
+    and `mariadb_info_schema_innodb_trx_idle_sessions` (idle inside a transaction).
+  - A transaction is listed from its first read or write of an InnoDB table: a session
+    that has only run `START TRANSACTION`, or has touched other engines only, does not
+    count as inside a transaction.
+  - The exporter's own sessions are left out.
+  - Example alerts: `mariadb_info_schema_innodb_trx_oldest_transaction_seconds > 600`,
+    `sum(mariadb_info_schema_processlist_sessions{state="waiting_for_metadata_lock"}) > 5`.
 - `locks`, `metadata` – Require `performance_schema` enabled
 - `userstat` – Requires `@@userstat=1` and `USER_STATISTICS` enabled
 - `system` – Reads the OS, not the database. Only enable it when the exporter runs on the same host as `MariaDB`; on managed services (RDS, SkySQL, …) it would describe the exporter's host instead
@@ -472,6 +501,7 @@ mariadb_exporter
 ├── bin
 ├── cli
 ├── collectors
+│   ├── activity
 │   ├── auto_increment
 │   ├── config.rs
 │   ├── default

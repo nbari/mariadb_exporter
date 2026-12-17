@@ -31,6 +31,15 @@ and release history through 0.12.0.
   nothing warned of that. `--exclude-databases` applies; `SEQUENCE` objects are not
   measured. The dashboard has a row for it.
 
+- `--collector.activity` (opt-in) answers the first questions of an incident from
+  `information_schema.PROCESSLIST` and `INNODB_TRX`: sessions by command and by a fixed
+  set of states (`mariadb_info_schema_processlist_sessions`), sessions of the 20 busiest
+  accounts, the longest-running statement, and open InnoDB transactions by state, the
+  age of the oldest, how many are older than 1, 5 and 60 minutes, and how many sessions
+  are idle inside one. The statement text is never read and the exporter's own sessions
+  are left out. Needs `PROCESS`; without it nothing is published. The dashboard has a
+  row for it.
+
 ### Fixed
 
 - The documented exporter user can read the replica status again. The README, the setup

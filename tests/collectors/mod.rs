@@ -1,3 +1,4 @@
+pub mod activity;
 pub mod auto_increment;
 pub mod common;
 pub mod connection;

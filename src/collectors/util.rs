@@ -10,7 +10,9 @@ use regex::Regex;
 use secrecy::{ExposeSecret, SecretString};
 use sqlx::Connection;
 use sqlx::mysql::{MySqlConnectOptions, MySqlConnection};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::{str::FromStr, sync::Arc};
 use tracing::{debug, warn};
 use url::Url;
@@ -26,6 +28,16 @@ static DEFAULT_DB: OnceCell<String> = OnceCell::new();
 
 /// `MariaDB` version number (e.g., `100_400` for v10.4).
 static MARIADB_VERSION: OnceCell<ArcSwap<i32>> = OnceCell::new();
+
+/// Thread ids of the sessions the exporter's pool opened, newest last.
+static OWN_SESSIONS: Mutex<VecDeque<u64>> = Mutex::new(VecDeque::new());
+
+/// How many of the exporter's own thread ids are remembered.
+///
+/// The pool holds three sessions. A session it gave up can run on for the scrape budget,
+/// and a pool that is replacing its sessions opens three more, so a handful would do; the
+/// rest is margin. The list has to be bounded because nothing tells when a session ended.
+pub const OWN_SESSIONS_KEPT: usize = 16;
 
 /// Conversion factor: Picoseconds to Seconds
 pub const PICO_TO_SECONDS: f64 = 1_000_000_000_000.0;
@@ -302,6 +314,31 @@ pub fn is_database_excluded(datname: &str) -> bool {
     get_excluded_databases().iter().any(|d| d == datname)
 }
 
+/// Remember the thread id of a session the exporter opened, so that a collector describing
+/// the server's sessions can leave the exporter's own out. Only the newest
+/// [`OWN_SESSIONS_KEPT`] are kept.
+pub fn note_own_session(thread_id: u64) {
+    let mut sessions = OWN_SESSIONS.lock().unwrap_or_else(PoisonError::into_inner);
+    if sessions.contains(&thread_id) {
+        return;
+    }
+    if sessions.len() >= OWN_SESSIONS_KEPT {
+        sessions.pop_front();
+    }
+    sessions.push_back(thread_id);
+}
+
+/// The thread ids remembered by [`note_own_session`], oldest first.
+#[must_use]
+pub fn own_sessions() -> Vec<u64> {
+    OWN_SESSIONS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .copied()
+        .collect()
+}
+
 /// Set the `MariaDB` version. Call this once during startup after connecting.
 pub fn set_mariadb_version(version: i32) {
     let cell = MARIADB_VERSION.get_or_init(|| ArcSwap::from_pointee(0));
@@ -392,10 +429,13 @@ fn parse_database_from_dsn(dsn: &SecretString) -> Option<String> {
 pub fn set_base_connect_options_from_dsn(dsn: &SecretString) -> Result<()> {
     if BASE_OPTS.get().is_none() {
         let opts = MySqlConnectOptions::from_str(dsn.expose_secret())?;
-        let _ = BASE_OPTS.set(opts.clone());
-
+        // The default database first: a caller that finds the options set skips this
+        // block, and must find the default database with them. Set the other way round,
+        // `open_db_connection` could run in between and open the default database, which
+        // it is there to refuse.
         let dbname = parse_database_from_dsn(dsn).unwrap_or_else(|| "mysql".to_string());
         let _ = DEFAULT_DB.set(dbname);
+        let _ = BASE_OPTS.set(opts);
     }
 
     Ok(())

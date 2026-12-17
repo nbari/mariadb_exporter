@@ -196,7 +196,8 @@ ensure_exporter() {
         "$bin" --port "$port" \
         --collector.default --collector.exporter --collector.innodb \
         --collector.replication --collector.locks --collector.metadata \
-        --collector.schema --collector.auto_increment --collector.userstat \
+        --collector.schema --collector.auto_increment --collector.activity \
+        --collector.userstat \
         --collector.query_response_time \
         --collector.statements --collector.tls --collector.system \
         >"${ARTIFACT_DIR}/exporter.log" 2>&1 &

@@ -164,6 +164,7 @@ register_collectors! {
     statements => StatementsCollector,
     schema => SchemaCollector,
     auto_increment => AutoIncrementCollector,
+    activity => ActivityCollector,
     replication => ReplicationCollector,
     locks => LocksCollector,
     metadata => MetadataCollector,

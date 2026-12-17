@@ -29,6 +29,7 @@ const PRIVILEGED_STATEMENTS: &[&str] = &[
     "SHOW SLAVE STATUS",
     "SHOW REPLICA STATUS",
     "SELECT COUNT(*) FROM information_schema.PROCESSLIST",
+    "SELECT COUNT(*) FROM information_schema.INNODB_TRX",
     "SELECT COUNT(*) FROM information_schema.tables",
 ];
 

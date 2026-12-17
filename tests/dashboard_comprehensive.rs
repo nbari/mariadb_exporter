@@ -201,12 +201,10 @@ fn dashboard_has_host_system_row() {
     }
 }
 
-/// Enabling `--collector.auto_increment` must show something: its row exists, ships
-/// collapsed like the other opt-in rows, and charts the metric the collector publishes.
-#[test]
-fn dashboard_has_auto_increment_row() {
+/// The metrics charted in the row of an opt-in collector, found by the flag in its title.
+/// Such a row ships collapsed, like the other opt-in rows.
+fn metrics_of_opt_in_row(flag: &str) -> HashSet<String> {
     let dashboard = load_dashboard();
-
     let row = dashboard
         .get("panels")
         .and_then(Value::as_array)
@@ -216,26 +214,55 @@ fn dashboard_has_auto_increment_row() {
                     && panel
                         .get("title")
                         .and_then(Value::as_str)
-                        .is_some_and(|title| title.contains("--collector.auto_increment"))
+                        .is_some_and(|title| title.contains(flag))
             })
         });
     let Some(row) = row else {
-        panic!("Dashboard should have a row for --collector.auto_increment");
+        panic!("Dashboard should have a row for {flag}");
     };
     assert_eq!(
         row.get("collapsed"),
         Some(&Value::Bool(true)),
-        "the opt-in auto_increment row should ship collapsed"
+        "the opt-in row for {flag} should ship collapsed"
     );
 
     let mut metrics = HashSet::new();
     if let Some(children) = row.get("panels").and_then(Value::as_array) {
         extract_metrics_from_panels(children, &mut metrics);
     }
+    metrics
+}
+
+/// Enabling `--collector.auto_increment` must show something: its row charts the metric
+/// the collector publishes.
+#[test]
+fn dashboard_has_auto_increment_row() {
+    let metrics = metrics_of_opt_in_row("--collector.auto_increment");
     assert!(
         metrics.contains("mariadb_info_schema_auto_increment_used_ratio"),
         "the auto_increment row should chart the used ratio: {metrics:?}"
     );
+}
+
+/// Every metric of `--collector.activity` is charted in its row, otherwise enabling the
+/// collector produces series nobody sees.
+#[test]
+fn dashboard_has_activity_row() {
+    let metrics = metrics_of_opt_in_row("--collector.activity");
+    for expected in [
+        "mariadb_info_schema_processlist_sessions",
+        "mariadb_info_schema_processlist_sessions_by_user",
+        "mariadb_info_schema_processlist_longest_statement_seconds",
+        "mariadb_info_schema_innodb_trx_transactions",
+        "mariadb_info_schema_innodb_trx_oldest_transaction_seconds",
+        "mariadb_info_schema_innodb_trx_transactions_older_than",
+        "mariadb_info_schema_innodb_trx_idle_sessions",
+    ] {
+        assert!(
+            metrics.contains(expected),
+            "the activity row should chart {expected}"
+        );
+    }
 }
 
 #[test]
