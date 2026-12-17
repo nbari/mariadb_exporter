@@ -14,9 +14,9 @@ find_release() {
         '
 }
 
-owned_draft() {
+owned_release() {
     jq -e --arg sha "$GITHUB_SHA" --arg marker "$marker" '
-        .draft == true and .target_commitish == $sha and (.body | contains($marker))
+        (.draft == false or .target_commitish == $sha) and ((.body // "") | contains($marker))
     ' <<<"$1" >/dev/null
 }
 
@@ -54,19 +54,29 @@ claim_tag() {
 local_sums="$(cd dist && sha256sum -- *)"
 crate_sum="$(sha256sum -- "dist/$PACKAGE-$VERSION.crate" | cut -d ' ' -f 1)"
 existing="$(find_release)"
+if [[ "$existing" != null ]]; then
+    owned_release "$existing" ||
+        fail "Another run owns the release for $VERSION. Inspect $(jq -r .html_url <<<"$existing")."
+fi
 if [[ "$existing" == null ]] || jq -e '.draft == true' <<<"$existing" >/dev/null; then
-    bash .github/scripts/check-release-version.sh "$VERSION"
-    if [[ "$existing" != null ]]; then
-        owned_draft "$existing" ||
-            fail "An unrelated draft already exists for $VERSION. Inspect $(jq -r .html_url <<<"$existing")."
-        gh api -X DELETE "$releases/$(jq -er .id <<<"$existing")"
-    fi
+    tag_status="$(bash .github/scripts/check-release-version.sh "$VERSION")"
+    if [[ "$tag_status" == tagged ]]; then
+        # Keep the draft and its run marker if publication failed after claiming the tag.
+        [[ "$existing" != null ]] || fail "Tag $VERSION already exists without a draft owned by this run."
+        draft="$existing"
+    else
+        if [[ "$existing" != null ]]; then
+            gh api -X DELETE "$releases/$(jq -er .id <<<"$existing")"
+        fi
 
-    printf '\n%s\n' "$marker" >>"$RUNNER_TEMP/notes.md"
-    gh release create "$VERSION" dist/* --draft --target "$GITHUB_SHA" \
-        --title "$VERSION" --notes-file "$RUNNER_TEMP/notes.md"
-    draft="$(find_release)"
-    owned_draft "$draft" || fail "The draft changed during upload."
+        printf '\n%s\n' "$marker" >>"$RUNNER_TEMP/notes.md"
+        gh release create "$VERSION" dist/* --draft --target "$GITHUB_SHA" \
+            --title "$VERSION" --notes-file "$RUNNER_TEMP/notes.md"
+        draft="$(find_release)"
+        if ! jq -e '.draft == true' <<<"$draft" >/dev/null || ! owned_release "$draft"; then
+            fail "The draft changed during upload."
+        fi
+    fi
     verify_draft_assets "$draft"
 
     held="$(bash .github/scripts/crates-io-checksum.sh "$PACKAGE" "$VERSION")"
