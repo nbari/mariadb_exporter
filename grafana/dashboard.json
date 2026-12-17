@@ -6929,7 +6929,7 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "description": "Allocated but unused bytes (DATA_FREE) for the same 20 largest tables. A coarse signal: InnoDB counts free extents of the tablespace, not free space inside pages, so small tables stay at 0 and a growing table shows a few MiB of preallocated extents; with innodb_file_per_table=OFF the figure is the shared tablespace's. On a file-per-table InnoDB table, a large value next to a small table size means OPTIMIZE TABLE would shrink the file.",
+          "description": "Allocated but unused bytes (DATA_FREE) for the same tables (up to 20). A coarse signal: InnoDB counts free extents of the tablespace, not free space inside pages, so a small table can stay at 0 and a growing table can show a few MiB of preallocated extents. For a table stored in the shared (system) tablespace the figure is that tablespace's and repeats across tables and partitions. A large value next to a small table size means the file holds unused space; rebuilding a table that has a file of its own may give it back, and this gauge does not say how much.",
           "fieldConfig": {
             "defaults": {
               "color": {

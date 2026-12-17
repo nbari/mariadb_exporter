@@ -4,6 +4,8 @@ use mariadb_exporter::collectors::Collector;
 use mariadb_exporter::collectors::schema::SchemaCollector;
 use prometheus::Registry;
 use sqlx::MySqlPool;
+use sqlx::mysql::{MySqlConnectOptions, MySqlPoolOptions};
+use std::str::FromStr as _;
 
 const SIZE: &str = "mariadb_info_schema_table_size_bytes";
 const DATA_FREE: &str = "mariadb_info_schema_table_data_free_bytes";
@@ -147,129 +149,171 @@ async fn test_schema_collector_metrics_have_labels() -> Result<()> {
     Ok(())
 }
 
-/// The collector publishes `DATA_FREE` for the tables it publishes a size for, with the
-/// value `information_schema` reports.
+/// The `table` labels one family published for `schema`, sorted.
+fn tables_of(registry: &Registry, family: &str, schema: &str) -> Vec<String> {
+    let mut tables: Vec<String> = registry
+        .gather()
+        .iter()
+        .filter(|f| f.name() == family)
+        .flat_map(|f| f.get_metric().iter())
+        .filter(|m| {
+            m.get_label()
+                .iter()
+                .any(|l| l.name() == "schema" && l.value() == schema)
+        })
+        .flat_map(|m| m.get_label().iter())
+        .filter(|l| l.name() == "table")
+        .map(|l| l.value().to_string())
+        .collect();
+    tables.sort();
+    tables
+}
+
+/// Creates `schema` with `tables`, and an account that can read that schema and nothing
+/// else. Returns a pool for the account.
 ///
-/// The table is `MyISAM` on purpose: it accounts for deleted rows exactly and at once,
-/// while `InnoDB` reports free extents, which a small table never frees (issue #22) and
-/// which move with the purge thread.
+/// `information_schema.tables` lists only what the session may see, so through this pool
+/// the collector's "20 largest tables" are the fixture's, whatever else the test server
+/// holds and whatever other tests create meanwhile.
+async fn create_fixture(
+    admin: &MySqlPool,
+    schema: &str,
+    user: &str,
+    tables: &str,
+) -> Result<MySqlPool> {
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "DROP DATABASE IF EXISTS `{schema}`;
+         DROP USER IF EXISTS '{user}'@'%';
+         CREATE DATABASE `{schema}`;
+         USE `{schema}`;
+         {tables}
+         USE mysql;
+         CREATE USER '{user}'@'%' IDENTIFIED BY 'reader';
+         GRANT SELECT ON `{schema}`.* TO '{user}'@'%';"
+    )))
+    .execute(admin)
+    .await?;
+
+    let options = MySqlConnectOptions::from_str(&common::get_test_dsn())?
+        .username(user)
+        .password("reader")
+        .database(schema);
+    Ok(MySqlPoolOptions::new()
+        .max_connections(2)
+        .acquire_timeout(std::time::Duration::from_secs(5))
+        .connect_with(options)
+        .await?)
+}
+
+async fn drop_fixture(admin: &MySqlPool, schema: &str, user: &str) -> Result<()> {
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "DROP DATABASE IF EXISTS `{schema}`;
+         DROP USER IF EXISTS '{user}'@'%';"
+    )))
+    .execute(admin)
+    .await?;
+    Ok(())
+}
+
+/// The collector publishes `DATA_FREE` for exactly the tables it publishes a size for,
+/// with the value `information_schema` reports, and nothing for a table without a figure.
+///
+/// The fixture covers each kind of answer:
+/// - `half_deleted` is `MyISAM`, which reports the unused bytes of its data file as soon
+///   as rows are deleted. `InnoDB` reports free extents, which a small table never frees
+///   (issue #22), so it cannot give a predictable non-zero value;
+/// - `empty_memory` reports 0, a fact that must be published;
+/// - `small_innodb` reports whatever its tablespace has free (0 in a file of its own, the
+///   shared figure in the system tablespace);
+/// - `no_figure` is a `MERGE` table whose member does not exist: a base table for which
+///   the server reports `NULL` in every size column;
+/// - `a_view` is not a base table and is left out altogether.
 #[tokio::test]
 async fn test_schema_collector_publishes_data_free() -> Result<()> {
     const SCHEMA: &str = "mdbexp_schema_data_free";
-    const TABLE: &str = "half_deleted";
+    const USER: &str = "mdbexp_schema_reader";
+    const TABLES: &str = "
+        CREATE TABLE half_deleted (id INT PRIMARY KEY, pad VARCHAR(1000)) ENGINE=MyISAM;
+        INSERT INTO half_deleted SELECT seq, REPEAT('x', 1000) FROM seq_1_to_2000;
+        DELETE FROM half_deleted WHERE id % 2 = 0;
+        CREATE TABLE empty_memory (id INT PRIMARY KEY) ENGINE=MEMORY;
+        CREATE TABLE small_innodb (id INT PRIMARY KEY) ENGINE=InnoDB;
+        CREATE TABLE no_figure (id INT) ENGINE=MERGE UNION=(missing_member);
+        CREATE VIEW a_view AS SELECT id FROM small_innodb;";
 
-    let pool = common::create_test_pool().await?;
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-        "DROP DATABASE IF EXISTS `{SCHEMA}`;
-         CREATE DATABASE `{SCHEMA}`;
-         CREATE TABLE `{SCHEMA}`.`{TABLE}` (id INT PRIMARY KEY, pad VARCHAR(1000))
-             ENGINE=MyISAM;
-         INSERT INTO `{SCHEMA}`.`{TABLE}` SELECT seq, REPEAT('x', 1000) FROM seq_1_to_2000;
-         DELETE FROM `{SCHEMA}`.`{TABLE}` WHERE id % 2 = 0;"
-    )))
-    .execute(&pool)
-    .await?;
-
+    let admin = common::create_test_pool().await?;
     let checked = async {
-        let expected = server_data_free(&pool, SCHEMA, TABLE).await?;
-        anyhow::ensure!(
-            expected.is_some_and(|free| free > 0),
-            "the fixture should have free space, the server reports {expected:?}"
-        );
-
-        let collector = SchemaCollector::new();
-        let registry = Registry::new();
-        collector.register_metrics(&registry)?;
-        collector.collect(&pool).await?;
-
-        // Every published table has a size; none may have a free-space series without one.
-        let sizes = series_count(&registry, SIZE);
-        anyhow::ensure!(
-            series_count(&registry, DATA_FREE) <= sizes,
-            "free space was published for tables without a size series"
-        );
-
-        // The collector reports the 20 largest tables. A 2 MB table ranks among them on
-        // any test server; on a lived-in one that has 20 larger tables it may not.
-        if table_value(&registry, SIZE, SCHEMA, TABLE).is_none() {
-            anyhow::ensure!(
-                sizes >= 20,
-                "{SCHEMA}.{TABLE} is missing from a snapshot of only {sizes} tables"
-            );
-            println!("skipping the value check: this server has 20 tables above 2 MB");
-            return Ok(());
-        }
-
-        let published = table_value(&registry, DATA_FREE, SCHEMA, TABLE);
-        #[allow(clippy::cast_precision_loss)]
-        let expected = expected.map(|free| free as f64);
-        anyhow::ensure!(
-            published == expected,
-            "{DATA_FREE} is {published:?}, information_schema reports {expected:?}"
-        );
-        Ok(())
+        let reader = create_fixture(&admin, SCHEMA, USER, TABLES).await?;
+        let checked = check_data_free(&admin, &reader, SCHEMA).await;
+        reader.close().await;
+        checked
     }
     .await;
-
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-        "DROP DATABASE IF EXISTS `{SCHEMA}`"
-    )))
-    .execute(&pool)
-    .await?;
-    pool.close().await;
-    checked
+    // Also after a failed setup: whatever it created must not stay behind.
+    let dropped = drop_fixture(&admin, SCHEMA, USER).await;
+    admin.close().await;
+    checked.and(dropped)
 }
 
-/// `DATA_FREE` is read as a nullable `BIGINT UNSIGNED`. Views report `NULL` in every size
-/// column; the collector leaves them out, and a view next to real tables must not make
-/// the query fail to decode.
-#[tokio::test]
-async fn test_schema_collector_data_free_with_views_and_empty_tables() -> Result<()> {
-    const SCHEMA: &str = "mdbexp_schema_data_free_edge";
+async fn check_data_free(admin: &MySqlPool, reader: &MySqlPool, schema: &str) -> Result<()> {
+    const SIZED: [&str; 4] = ["empty_memory", "half_deleted", "no_figure", "small_innodb"];
 
-    let pool = common::create_test_pool().await?;
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-        "DROP DATABASE IF EXISTS `{SCHEMA}`;
-         CREATE DATABASE `{SCHEMA}`;
-         CREATE TABLE `{SCHEMA}`.empty_innodb (id INT PRIMARY KEY) ENGINE=InnoDB;
-         CREATE TABLE `{SCHEMA}`.empty_memory (id INT PRIMARY KEY) ENGINE=MEMORY;
-         CREATE VIEW `{SCHEMA}`.a_view AS SELECT id FROM `{SCHEMA}`.empty_innodb;"
-    )))
-    .execute(&pool)
-    .await?;
-
-    let checked = async {
-        let view = server_data_free(&pool, SCHEMA, "a_view").await?;
-        anyhow::ensure!(view.is_none(), "a view should report NULL, got {view:?}");
-
-        let collector = SchemaCollector::new();
-        let registry = Registry::new();
-        collector.register_metrics(&registry)?;
-        collector.collect(&pool).await?;
-
-        for family in [SIZE, DATA_FREE] {
-            anyhow::ensure!(
-                table_value(&registry, family, SCHEMA, "a_view").is_none(),
-                "{family} was published for a view"
-            );
-        }
-        // An empty table reports 0, which is a fact and is published when the table ranks.
-        if table_value(&registry, SIZE, SCHEMA, "empty_innodb").is_some() {
-            let published = table_value(&registry, DATA_FREE, SCHEMA, "empty_innodb");
-            anyhow::ensure!(
-                published == Some(0.0),
-                "an empty InnoDB table should publish 0 free bytes, got {published:?}"
-            );
-        }
-        Ok(())
+    let mut before = Vec::new();
+    for table in SIZED {
+        before.push(server_data_free(admin, schema, table).await?);
     }
-    .await;
+    let [memory, half_deleted, no_figure, _] = before.as_slice() else {
+        anyhow::bail!("one figure per table");
+    };
+    anyhow::ensure!(
+        *memory == Some(0),
+        "an empty MEMORY table reports {memory:?}"
+    );
+    anyhow::ensure!(
+        half_deleted.is_some_and(|free| free > 0),
+        "the half-deleted table should have free space, the server reports {half_deleted:?}"
+    );
+    anyhow::ensure!(
+        no_figure.is_none(),
+        "the broken MERGE table should have no figure, the server reports {no_figure:?}"
+    );
+    let view = server_data_free(admin, schema, "a_view").await?;
+    anyhow::ensure!(view.is_none(), "a view should report NULL, got {view:?}");
 
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-        "DROP DATABASE IF EXISTS `{SCHEMA}`"
-    )))
-    .execute(&pool)
-    .await?;
-    pool.close().await;
-    checked
+    let collector = SchemaCollector::new();
+    let registry = Registry::new();
+    collector.register_metrics(&registry)?;
+    collector.collect(reader).await?;
+
+    // The account sees one schema, so these are all the series there are.
+    anyhow::ensure!(
+        tables_of(&registry, SIZE, schema) == SIZED,
+        "sized tables: {:?}",
+        tables_of(&registry, SIZE, schema)
+    );
+    anyhow::ensure!(
+        series_count(&registry, SIZE) == SIZED.len(),
+        "the account should see the fixture only"
+    );
+    anyhow::ensure!(
+        tables_of(&registry, DATA_FREE, schema) == ["empty_memory", "half_deleted", "small_innodb"],
+        "tables with a free-space series: {:?}",
+        tables_of(&registry, DATA_FREE, schema)
+    );
+    anyhow::ensure!(series_count(&registry, DATA_FREE) == 3);
+
+    for (table, before) in SIZED.into_iter().zip(before) {
+        // A table in the shared tablespace reports that tablespace's figure, which other
+        // tests move: the collector read it between these two readings.
+        let after = server_data_free(admin, schema, table).await?;
+        let published = table_value(&registry, DATA_FREE, schema, table);
+        #[allow(clippy::cast_precision_loss)]
+        let matches = |server: Option<u64>| published == server.map(|free| free as f64);
+        anyhow::ensure!(
+            matches(before) || matches(after),
+            "{DATA_FREE} for {table} is {published:?}, information_schema reported \
+             {before:?} before and {after:?} after"
+        );
+    }
+    Ok(())
 }

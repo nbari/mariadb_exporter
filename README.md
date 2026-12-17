@@ -196,10 +196,12 @@ mariadb_exporter \
 - `schema` – Queries `information_schema` (can be slow on large databases)
   - `mariadb_info_schema_table_data_free_bytes` is `DATA_FREE`, a coarse signal. InnoDB
     reports free extents of the tablespace, not free space inside pages: a small table
-    stays at 0 after deletes, a growing one shows a few MiB of preallocated extents, and
-    with `innodb_file_per_table=OFF` the figure describes the shared tablespace. The 20
-    tables are chosen by data + index size, so a large table that was emptied can leave
-    the list while its file is still big.
+    can stay at 0 after deletes, and a growing one can show a few MiB of preallocated
+    extents. For a table stored in the shared (system) tablespace the figure is that
+    tablespace's: it repeats across such tables and a partitioned table adds it once per
+    partition. MyISAM reports the unused bytes of its data file. The tables (up to 20)
+    are chosen by data + index size, so a large table that was emptied can leave the
+    list while its file is still big.
 - `locks`, `metadata` – Require `performance_schema` enabled
 - `userstat` – Requires `@@userstat=1` and `USER_STATISTICS` enabled
 - `system` – Reads the OS, not the database. Only enable it when the exporter runs on the same host as `MariaDB`; on managed services (RDS, SkySQL, …) it would describe the exporter's host instead
