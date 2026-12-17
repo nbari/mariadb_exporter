@@ -280,6 +280,11 @@ mariadb_exporter \
   It also reads `information_schema.STATISTICS`, which opens every table (as the
   `schema` collector does), and `mysql.innodb_index_stats` for the sizes; `SELECT` on
   `*.*` covers both (included in recommended setup). `--exclude-databases` applies.
+  Neither source says whether its counting was interrupted: reads made while
+  `userstat` was off for a time, while the Performance Schema left tables or accounts
+  out, or by a session that was taken out of its instrumentation and has since gone,
+  are missing without a trace. The collector checks how the source is set up now, not
+  how it was. Know the history of the source before dropping an index it calls unused.
   Only the indexes of tables the exporter's account can see are counted and listed:
   with an account that may read some schemas only, the figures are those of these
   schemas.

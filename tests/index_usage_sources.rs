@@ -34,7 +34,7 @@ const FILLERS: usize = 22;
 /// Not among them, although nothing reads them either: `orders.uq_ref` (unique),
 /// `docs.ft_body` (full-text), the primary keys, and `Mixed.by_k`, which the workload does
 /// read and which differs from the unused `mixed.by_k` only in the case of its table.
-const UNUSED: [(&str, &str); 8] = [
+const UNUSED: [(&str, &str); 11] = [
     ("orders", "never_read"),
     ("mixed", "by_k"),
     ("parted", "by_v"),
@@ -42,6 +42,9 @@ const UNUSED: [(&str, &str); 8] = [
     ("tag", "by_k"),
     ("tag#P#x", "by_k"),
     ("par#P#ted", "by_v"),
+    ("bare", "by_k"),
+    ("bare#P#x", "by_k"),
+    ("sub", "by_a"),
     ("my", "by_j"),
     // Backs a foreign key and nothing else. Documented: the checks of the constraint are
     // not counted as reads, by either source.
@@ -93,11 +96,21 @@ async fn create_fixture(pool: &MySqlPool) -> Result<()> {
          INSERT INTO `tag#P#x` SELECT seq, seq FROM seq_1_to_6000;
          CREATE TABLE `par#P#ted` (id INT PRIMARY KEY, v INT, KEY by_v (v))
              ENGINE=InnoDB PARTITION BY HASH (id) PARTITIONS 2;
-         INSERT INTO `par#P#ted` VALUES (1, 1), (2, 2);"
+         INSERT INTO `par#P#ted` VALUES (1, 1), (2, 2);
+         CREATE TABLE bare (id INT PRIMARY KEY, k INT, KEY by_k (k))
+             ENGINE=InnoDB STATS_PERSISTENT=0;
+         INSERT INTO bare VALUES (1, 1);
+         CREATE TABLE `bare#P#x` (id INT PRIMARY KEY, k INT, KEY by_k (k)) ENGINE=InnoDB;
+         INSERT INTO `bare#P#x` SELECT seq, seq FROM seq_1_to_3000;
+         CREATE TABLE sub (id INT, d INT, a INT, PRIMARY KEY (id, d), KEY by_a (a))
+             ENGINE=InnoDB PARTITION BY RANGE (d) SUBPARTITION BY HASH (id) SUBPARTITIONS 2
+             (PARTITION Old VALUES LESS THAN (10),
+              PARTITION `New#P#er` VALUES LESS THAN MAXVALUE);
+         INSERT INTO sub VALUES (1, 1, 1), (2, 20, 2);"
     );
     let mut sized = String::from(
         "ANALYZE TABLE orders, Mixed, mixed, parted, docs, parent, child, tag, `tag#P#x`, \
-         `par#P#ted`",
+         `par#P#ted`, bare, `bare#P#x`, sub",
     );
     for filler in 1..=FILLERS {
         write!(
@@ -289,6 +302,8 @@ async fn check_sizes(
         page < tag && tag < tag_x,
         "tag.by_k is {tag} bytes and `tag#P#x`.by_k {tag_x}"
     );
+    let bare_x = recorded("bare#P#x", "by_k").await?;
+    anyhow::ensure!(bare_x > page, "`bare#P#x`.by_k is {bare_x} bytes");
 
     for (table, index, bytes, why) in [
         ("orders", "never_read", never_read, "the largest"),
@@ -306,6 +321,13 @@ async fn check_sizes(
             "by_v",
             2.0 * page,
             "two partitions of a table with #P# in its name",
+        ),
+        ("bare#P#x", "by_k", bare_x, "its own"),
+        (
+            "sub",
+            "by_a",
+            4.0 * page,
+            "two subpartitions in each of two partitions, one with #P# in its name",
         ),
         (
             "child",
@@ -336,6 +358,11 @@ async fn check_sizes(
             "a full-text search is not counted as a read",
         ),
         ("my", "by_j", "MyISAM has no size on record"),
+        (
+            "bare",
+            "by_k",
+            "its table has no size on record, and `bare#P#x` is another table",
+        ),
         ("filler_22", "by_k", "20 larger or earlier ones come first"),
     ] {
         anyhow::ensure!(

@@ -38,17 +38,17 @@ impl Source {
 
     /// The reads the source has counted, as one branch of the collector's `UNION ALL`:
     /// schema, table and index name as bytes, four columns that only an index's own row
-    /// fills, the rows read, and no sizes.
+    /// fills, the rows read, and no size.
     const fn reads(self) -> &'static str {
         match self {
             Self::Userstat => {
                 "SELECT CAST(TABLE_SCHEMA AS BINARY), CAST(TABLE_NAME AS BINARY),
-                        CAST(INDEX_NAME AS BINARY), NULL, NULL, NULL, NULL, ROWS_READ, NULL, NULL
+                        CAST(INDEX_NAME AS BINARY), NULL, NULL, NULL, NULL, ROWS_READ, NULL
                  FROM information_schema.INDEX_STATISTICS"
             }
             Self::PerformanceSchema => {
                 "SELECT CAST(OBJECT_SCHEMA AS BINARY), CAST(OBJECT_NAME AS BINARY),
-                        CAST(INDEX_NAME AS BINARY), NULL, NULL, NULL, NULL, COUNT_READ, NULL, NULL
+                        CAST(INDEX_NAME AS BINARY), NULL, NULL, NULL, NULL, COUNT_READ, NULL
                  FROM performance_schema.table_io_waits_summary_by_index_usage
                  WHERE OBJECT_TYPE = 'TABLE' AND INDEX_NAME IS NOT NULL"
             }
@@ -71,6 +71,13 @@ type IndexRow = (String, String, String, i64, i64, Option<i64>, i64, i64, i64);
 /// `userstat` was switched on, `FLUSH INDEX_STATISTICS`, or the summary table was
 /// truncated. The server does not say when that was, so neither can this collector; an
 /// index that looks unused an hour after a restart proves nothing.
+///
+/// Nor does either source say whether its counting was interrupted meanwhile. What is
+/// checked is how the source is set up now. Reads made while `userstat` was off for a
+/// time, while the Performance Schema was set to leave tables or accounts out, or by a
+/// session that was taken out of its instrumentation and has since gone, were not
+/// counted and have left no trace (measured on 11.8 for such a session). Before an
+/// index is dropped for being unused, the history of the source has to be known.
 ///
 /// Counted as unused are indexes that could be dropped for not being read:
 ///
@@ -303,11 +310,12 @@ impl IndexUsageCollector {
         // exist (`STATISTICS`, one row per column: the first column stands for the index),
         // the reads the source counted, and the sizes `InnoDB` has on record.
         //
-        // `InnoDB` records a partition as `table#P#partition`, which is also what a table
-        // is called that has `#P#` in its own name. Each such row is therefore offered
-        // twice, under the name as it stands and under the name before the last `#P#`,
-        // and an index takes the sizes recorded under its table's own name if there are
-        // any, else the sum of those of its partitions.
+        // `InnoDB` records the size of a partition under `table#P#partition`, or
+        // `table#P#partition#SP#subpartition`. A table, and a partition, may have `#P#`
+        // in its own name, so the name does not tell which table a row belongs to:
+        // `information_schema.PARTITIONS` does. Its partitions are looked up in the
+        // statistics by their exact names (a lookup by primary key for each), and every
+        // other row counts for the table it names.
         //
         // They are stacked and grouped, not joined. Joined, the server compared every
         // index with every row of the reads: 8.5 s for 8000 indexes with `userstat`, 4.9 s
@@ -341,14 +349,14 @@ impl IndexUsageCollector {
                         MAX(u.index_name) AS index_name,
                         COALESCE(SUM(u.rows_read), 0) AS rows_read,
                         (MAX(u.droppable) = 1 AND COALESCE(SUM(u.rows_read), 0) = 0) AS unused,
-                        COALESCE(SUM(u.size_bytes), SUM(u.partition_bytes)) AS size_bytes
+                        SUM(u.size_bytes) AS size_bytes
                  FROM (
                    SELECT CAST(s.TABLE_SCHEMA AS BINARY) AS s, CAST(s.TABLE_NAME AS BINARY) AS t,
                           CAST(s.INDEX_NAME AS BINARY) AS i,
                           s.TABLE_SCHEMA AS table_schema, s.TABLE_NAME AS table_name,
                           s.INDEX_NAME AS index_name,
                           (s.NON_UNIQUE = 1 AND s.INDEX_TYPE IN ('BTREE', 'HASH')) AS droppable,
-                          NULL AS rows_read, NULL AS size_bytes, NULL AS partition_bytes
+                          NULL AS rows_read, NULL AS size_bytes
                    FROM information_schema.STATISTICS s
                    WHERE s.SEQ_IN_INDEX = 1
                      AND s.TABLE_SCHEMA NOT IN ({system_schemas}){user_excluded}
@@ -357,18 +365,20 @@ impl IndexUsageCollector {
                    UNION ALL
                    SELECT CAST(database_name AS BINARY), CAST(table_name AS BINARY),
                           CAST(index_name AS BINARY), NULL, NULL, NULL, NULL, NULL,
-                          stat_value * @@innodb_page_size, NULL
+                          stat_value * @@innodb_page_size
                    FROM mysql.innodb_index_stats
                    WHERE stat_name = 'size'
                    UNION ALL
-                   SELECT CAST(database_name AS BINARY),
-                          CAST(LEFT(table_name, CHAR_LENGTH(table_name) - 3
-                                    - CHAR_LENGTH(SUBSTRING_INDEX(table_name, '#P#', -1)))
-                               AS BINARY),
-                          CAST(index_name AS BINARY), NULL, NULL, NULL, NULL, NULL,
-                          NULL, stat_value * @@innodb_page_size
-                   FROM mysql.innodb_index_stats
-                   WHERE stat_name = 'size' AND table_name LIKE '%#P#%'
+                   SELECT CAST(p.TABLE_SCHEMA AS BINARY), CAST(p.TABLE_NAME AS BINARY),
+                          CAST(st.index_name AS BINARY), NULL, NULL, NULL, NULL, NULL,
+                          st.stat_value * @@innodb_page_size
+                   FROM information_schema.PARTITIONS p
+                   JOIN mysql.innodb_index_stats st
+                     ON st.database_name = p.TABLE_SCHEMA
+                    AND st.table_name = CONCAT(p.TABLE_NAME, '#P#', p.PARTITION_NAME,
+                          COALESCE(CONCAT('#SP#', p.SUBPARTITION_NAME), ''))
+                    AND st.stat_name = 'size'
+                   WHERE p.PARTITION_NAME IS NOT NULL
                  ) u
                  GROUP BY u.s, u.t, u.i
                  HAVING MAX(u.droppable) IS NOT NULL
