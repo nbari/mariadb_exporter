@@ -46,9 +46,13 @@ and release history through 0.12.0.
   without a limit before it was taken back; against a silent server three of them held
   all three connections, and `/metrics` reported `mariadb_up 0` for a server that was
   reachable again. The connection of an unanswered health ping is now closed at once,
-  and any other is closed if it has not answered one second after the scrape budget. A
-  statement that is only slow keeps its connection until the server ends it, so the
-  exporter still uses at most three sessions.
+  and any other is closed when nothing has arrived one scrape budget and one second
+  after its query was given up. A statement that is only slow keeps its connection until
+  the server ends it, so the exporter still uses at most three sessions.
+- A connection past its two-minute lifetime is replaced after it has answered. The pool
+  closed it as soon as it was given back, also when the server still ran its statement,
+  and the next query then asked for a fourth session: error 1226 for an account with
+  `MAX_USER_CONNECTIONS 3`.
 - The `Containerfile` no longer suggests `MARIADB_EXPORTER_TLS_CERT` and
   `MARIADB_EXPORTER_TLS_KEY`. The exporter never read them, so setting them left a
   plaintext listener without a warning. TLS towards MariaDB is set in the DSN; the

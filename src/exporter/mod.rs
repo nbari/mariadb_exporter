@@ -41,6 +41,9 @@ const STARTUP_VERSION_TIMEOUT: Duration = Duration::from_secs(3);
 /// it back; see [`answers_before_release`].
 const RELEASE_GRACE: Duration = Duration::from_secs(1);
 
+/// How long a session is used before the pool replaces it, and how long one may sit idle.
+const CONNECTION_LIFETIME: Duration = Duration::from_mins(2);
+
 mod handlers;
 mod shutdown;
 #[cfg(feature = "telemetry")]
@@ -118,13 +121,33 @@ pub async fn new(
 ///
 /// Returns an error if the DSN cannot be parsed.
 pub fn connect_pool(dsn: &SecretString, scrape_timeout: Duration) -> Result<sqlx::MySqlPool> {
+    connect_pool_with_lifetime(dsn, scrape_timeout, CONNECTION_LIFETIME)
+}
+
+/// [`connect_pool`] with the lifetime of a session given, so that a test need not wait
+/// two minutes for a connection to grow old.
+///
+/// # Errors
+///
+/// Returns an error if the DSN cannot be parsed.
+#[doc(hidden)]
+pub fn connect_pool_with_lifetime(
+    dsn: &SecretString,
+    scrape_timeout: Duration,
+    lifetime: Duration,
+) -> Result<sqlx::MySqlPool> {
     let db_dsn = dsn.expose_secret().to_string();
     let release_timeout = scrape_timeout.saturating_add(RELEASE_GRACE);
 
     let pool = MySqlPoolOptions::new()
         .min_connections(0)
         .max_connections(3)
-        .max_lifetime(Duration::from_mins(2))
+        // Not the pool's `max_lifetime`: the pool applies that before it tests a
+        // connection it takes back, so it closed an old connection whose statement the
+        // server still ran, and opened a fourth session for the next query. An old
+        // connection is retired below instead, once it has answered.
+        .max_lifetime(None)
+        .idle_timeout(lifetime)
         .acquire_timeout(Duration::from_secs(2))
         .test_before_acquire(true)
         .after_connect(move |conn, _meta| {
@@ -133,7 +156,14 @@ pub fn connect_pool(dsn: &SecretString, scrape_timeout: Duration) -> Result<sqlx
                 Ok(())
             })
         })
-        .after_release(move |conn, _meta| Box::pin(answers_before_release(conn, release_timeout)))
+        .after_release(move |conn, meta| {
+            Box::pin(async move {
+                let answered = answers_before_release(conn, release_timeout).await?;
+                // `false` closes the connection with a goodbye; its slot is free for a
+                // new session only after that.
+                Ok(answered && meta.age < lifetime)
+            })
+        })
         .connect_lazy(&db_dsn)?;
 
     info!("Database pool initialized (lazy)");
@@ -162,6 +192,13 @@ pub fn connect_pool(dsn: &SecretString, scrape_timeout: Duration) -> Result<sqlx
 /// it instead of sending its own packet. The connection is in step again at that point,
 /// so it is asked once more and kept if it answers: the session stays and nothing has to
 /// be opened in its place.
+///
+/// Two cases are not covered. A statement that was given up while its rows were arriving
+/// does not come back: the driver reads a packet's header and body in two steps and
+/// loses the header when it is interrupted between them, so nothing it reads afterwards
+/// makes sense and the connection is closed on the limit. And the pool's own ping still
+/// follows this one without a limit, so a server that stops answering between the two
+/// keeps the slot as before.
 async fn answers_before_release(
     conn: &mut sqlx::MySqlConnection,
     limit: Duration,

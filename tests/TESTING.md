@@ -248,9 +248,14 @@ version lookup, `/health`, a scrape aborted on its budget. Two rules for such te
   it on, and its session counts against `MAX_USER_CONNECTIONS`; a fix that closes
   connections eagerly must be checked against
   `test_a_slow_statement_keeps_its_connection_when_it_is_given_up`.
+- Do not use `SLEEP()` as the slow statement. When several of them reach
+  `max_statement_time` together, MariaDB 11.4 now and then keeps one session busy for
+  seconds past the limit without answering (`Busy` in the process list), and the test
+  fails about once in fifteen runs. A wait for a lock the test holds (`WAITS_FOR_LOCK`)
+  is ended on time, with the error a slow query gets.
 
-The relay needs a TCP DSN without TLS; with a Unix-socket DSN these tests skip with a
-message.
+The relay needs a TCP DSN without TLS. With a Unix-socket DSN these tests check nothing
+and still report `ok`; the note that says so is only shown with `--nocapture`.
 
 ## Common Pitfalls and Solutions
 

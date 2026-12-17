@@ -45,9 +45,14 @@ const HEALTH_TIMEOUT: Duration = Duration::from_secs(2);
 /// would hold one of the pool's three slots: three probes took all of them, and
 /// `/metrics` reported `mariadb_up 0` for a server that was reachable again.
 ///
-/// Detaching returns the slot at once and dropping the connection closes its socket. A
-/// ping leaves no statement running, so no session stays behind on the server.
+/// Detaching returns the slot at once, and a ping leaves no statement running, so no
+/// session stays behind on the server. The connection is closed with a goodbye
+/// (`COM_QUIT`), for which there is [`GOODBYE_TIMEOUT`]: a server that reads on later
+/// finds an orderly end and not an aborted connection to count and to log.
 struct Probe(Option<PoolConnection<MySql>>);
+
+/// How long closing a given-up connection may take before its socket is just dropped.
+const GOODBYE_TIMEOUT: Duration = Duration::from_secs(1);
 
 impl Probe {
     async fn ping(mut self) -> Result<(), sqlx::Error> {
@@ -62,8 +67,16 @@ impl Probe {
 
 impl Drop for Probe {
     fn drop(&mut self) {
-        if let Some(conn) = self.0.take() {
-            drop(conn.detach());
+        let Some(conn) = self.0.take() else {
+            return;
+        };
+        let conn = conn.detach();
+        // Outside a runtime there is nothing to send the goodbye with: dropping the
+        // connection closes its socket.
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                let _ = tokio::time::timeout(GOODBYE_TIMEOUT, conn.close()).await;
+            });
         }
     }
 }

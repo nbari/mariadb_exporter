@@ -35,7 +35,8 @@ fn scrape_runtime_args(cmd: Command) -> Command {
                  A scrape that exceeds it is aborted and answered with 504 Gateway Timeout;\n\
                  aborting drops the in-flight queries. Their connections return to the pool\n\
                  when the server ends the statement, which it does after this budget, and\n\
-                 are closed if the server stays silent for a second longer.\n\n\
+                 are closed if nothing has arrived one budget and one second after the\n\
+                 abort.\n\n\
                  /metrics is single-flight: while a scrape is running, another one is\n\
                  refused with 503 Service Unavailable rather than doubling the load on an\n\
                  already-slow server. The gate is released on every exit path, including\n\

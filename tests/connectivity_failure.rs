@@ -46,10 +46,14 @@ struct Relay {
     port: u16,
     /// While set, a packet that matches is held. Connections held earlier stay silent.
     stalling: AtomicBool,
+    /// Connections the client opened.
+    opened: AtomicUsize,
     /// Connections on which a packet was held.
     held: AtomicUsize,
     /// Those that the client closed while its packet was still unanswered.
     closed_by_client: AtomicUsize,
+    /// Those of them on which the last thing the client sent was `COM_QUIT`.
+    closed_with_goodbye: AtomicUsize,
 }
 
 impl Relay {
@@ -62,13 +66,16 @@ impl Relay {
         let relay = Arc::new(Self {
             port: listener.local_addr()?.port(),
             stalling: AtomicBool::new(true),
+            opened: AtomicUsize::new(0),
             held: AtomicUsize::new(0),
             closed_by_client: AtomicUsize::new(0),
+            closed_with_goodbye: AtomicUsize::new(0),
         });
         tokio::spawn({
             let relay = Arc::clone(&relay);
             async move {
                 while let Ok((client, _)) = listener.accept().await {
+                    relay.opened.fetch_add(1, Ordering::SeqCst);
                     tokio::spawn(relay_one(
                         client,
                         upstream.clone(),
@@ -85,8 +92,16 @@ impl Relay {
         self.stalling.store(stalling, Ordering::SeqCst);
     }
 
+    fn opened(&self) -> usize {
+        self.opened.load(Ordering::SeqCst)
+    }
+
     fn held(&self) -> usize {
         self.held.load(Ordering::SeqCst)
+    }
+
+    fn closed_with_goodbye(&self) -> usize {
+        self.closed_with_goodbye.load(Ordering::SeqCst)
     }
 
     /// Waits up to `limit` for the client to have closed `expected` held connections, and
@@ -128,8 +143,18 @@ async fn relay_one(client: TcpStream, upstream: String, hold: Hold, relay: Arc<R
             relay.held.fetch_add(1, Ordering::SeqCst);
             // Say nothing more, and swallow what the client still sends (a ping, for
             // example) until it closes the connection.
-            let mut ignored = [0_u8; 512];
-            while matches!(from_client.read(&mut ignored).await, Ok(read) if read > 0) {}
+            let mut swallowed = Vec::new();
+            let mut chunk = [0_u8; 512];
+            while let Ok(read) = from_client.read(&mut chunk).await {
+                if read == 0 {
+                    break;
+                }
+                swallowed.extend(chunk.iter().take(read));
+            }
+            // `COM_QUIT`: a payload of one byte, 1, as the first packet of a command.
+            if swallowed.ends_with(&[1, 0, 0, 0, 1]) {
+                relay.closed_with_goodbye.fetch_add(1, Ordering::SeqCst);
+            }
             relay.closed_by_client.fetch_add(1, Ordering::SeqCst);
             break;
         }
@@ -430,10 +455,29 @@ async fn test_health_answers_503_when_its_ping_is_never_answered() -> Result<()>
         held,
         "the connection whose ping was given up must be closed, not handed back"
     );
+    assert_eq!(
+        relay.closed_with_goodbye(),
+        held,
+        "a given-up probe should end its connection with COM_QUIT, which the server does \
+         not count as an aborted client"
+    );
 
     // The server answers again: nothing is left over from the stalled probe.
     relay.stall(false);
     assert_eq!(eventually_answers(&url, 200, None).await, Ok(()));
+
+    // An answered probe hands its connection back. The pool never holds more than three,
+    // so more than two new ones over these probes means they are being thrown away.
+    let opened = relay.opened();
+    for _ in 0..8 {
+        assert_eq!(client.get(&url).send().await?.status(), 200);
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let new = relay.opened() - opened;
+    assert!(
+        new <= 2,
+        "eight answered probes opened {new} connections: the pool is not getting them back"
+    );
 
     handle.abort();
     Ok(())
@@ -479,6 +523,7 @@ async fn test_stalled_health_probes_do_not_take_pool_slots() -> Result<()> {
         held,
         "connections of probes that were given up must be closed"
     );
+    assert_eq!(relay.closed_with_goodbye(), held);
     assert_eq!(
         eventually_answers(&format!("{base}/metrics"), 200, Some("mariadb_up 1")).await,
         Ok(()),
@@ -543,55 +588,118 @@ async fn test_aborted_scrapes_do_not_take_pool_slots_when_the_server_is_silent()
     Ok(())
 }
 
-/// The other side of closing given-up connections: a statement that is only slow keeps
-/// its connection. `MariaDB` runs a statement on after its client disconnected, and the
-/// session counts against `MAX_USER_CONNECTIONS` meanwhile, so closing the connection at
-/// once and opening another would ask for a fourth session from an account that, as
-/// documented, allows three. The pool waits for the server to end the statement, which
-/// the statement limit of the scrape budget makes it do, and keeps the session.
-#[tokio::test]
-async fn test_a_slow_statement_keeps_its_connection_when_it_is_given_up() -> Result<()> {
-    const USER: &str = "mdbexp_pool_slots";
+/// A statement that waits for the lock named by its parameter and, like a slow query, is
+/// ended by the statement limit with error 1969. (`GET_LOCK` on its own returns `NULL`
+/// when it is interrupted, which is an answer and not an error.)
+///
+/// It is not `SLEEP()`: when several of those reach the statement limit together,
+/// `MariaDB` 11.4 now and then keeps one session busy for seconds after the limit without
+/// answering (`Busy` in the process list), which says something about that function and
+/// nothing about slow statements.
+const WAITS_FOR_LOCK: &str = "SELECT COUNT(*) FROM (SELECT GET_LOCK(?, 30) AS got) AS waited";
+
+/// What [`give_up_three_slow_statements`] saw.
+struct GivenUp {
+    /// The sessions that ran the statements.
+    sessions: Vec<u64>,
+    /// Connections the pool had shortly after the statements were given up, while the
+    /// server still ran them.
+    kept_while_running: u32,
+    /// The sessions the pool used once the server had ended the statements.
+    used_afterwards: Vec<u64>,
+}
+
+/// The sessions three concurrent queries get from `pool`, once all three succeed. Not
+/// necessarily at the first attempt: the pool still has to read the answers of the
+/// statements that were given up, and where it replaces a session, the server has to
+/// have let go of the old one before it admits the new one.
+async fn sessions_once_usable(pool: &sqlx::MySqlPool) -> Result<Vec<u64>> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let again = futures::future::join_all(
+            (0..3).map(|_| sqlx::query_scalar::<_, u64>("SELECT CONNECTION_ID()").fetch_one(pool)),
+        )
+        .await;
+        match again.into_iter().collect::<Result<Vec<_>, _>>() {
+            Ok(sessions) => return Ok(sessions),
+            Err(error) if tokio::time::Instant::now() >= deadline => {
+                return Err(anyhow::Error::new(error)
+                    .context("the pool was not usable after the given-up statements"));
+            }
+            Err(_) => tokio::time::sleep(Duration::from_millis(200)).await,
+        }
+    }
+}
+
+/// Runs three statements that outlast `budget` through a pool for a new account `user`
+/// that allows three sessions, gives them up once their connections are older than
+/// `older_than`, as an aborted scrape does, and uses the pool again after the server has
+/// stopped them. With `lifetime` the pool replaces its sessions at that age.
+///
+/// The statements wait for a lock that this function holds; see [`WAITS_FOR_LOCK`].
+async fn give_up_three_slow_statements(
+    user: &str,
+    budget: Duration,
+    lifetime: Option<Duration>,
+    older_than: Duration,
+) -> Result<GivenUp> {
     let admin = common::create_test_pool().await?;
 
     let checked = async {
         sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-            "DROP USER IF EXISTS '{USER}'@'%';
-             CREATE USER '{USER}'@'%' IDENTIFIED BY 'slots' WITH MAX_USER_CONNECTIONS 3;"
+            "DROP USER IF EXISTS '{user}'@'%';
+             CREATE USER '{user}'@'%' IDENTIFIED BY 'slots' WITH MAX_USER_CONNECTIONS 3;"
         )))
         .execute(&admin)
         .await?;
+        // Held until this connection goes back to `admin`, which is closed below.
+        let mut holder = admin.acquire().await?;
+        let held: Option<i64> = sqlx::query_scalar("SELECT GET_LOCK(?, 0)")
+            .bind(user)
+            .fetch_one(&mut *holder)
+            .await?;
+        anyhow::ensure!(held == Some(1), "the lock {user} is taken");
         let mut url = url::Url::parse(&common::get_test_dsn())?;
-        url.set_username(USER)
+        url.set_username(user)
             .map_err(|()| anyhow::anyhow!("cannot set user"))?;
         url.set_password(Some("slots"))
             .map_err(|()| anyhow::anyhow!("cannot set password"))?;
         // The account has no privileges, so it connects without a default database.
         url.set_path("");
-        // The server stops this pool's statements after two seconds.
-        let pool = mariadb_exporter::exporter::connect_pool(
-            &SecretString::from(url.to_string()),
-            Duration::from_secs(2),
-        )?;
+        let dsn = SecretString::from(url.to_string());
+        // The server stops this pool's statements after `budget`.
+        let pool = match lifetime {
+            Some(lifetime) => {
+                mariadb_exporter::exporter::connect_pool_with_lifetime(&dsn, budget, lifetime)?
+            }
+            None => mariadb_exporter::exporter::connect_pool(&dsn, budget)?,
+        };
 
         let sleepers: Vec<_> = (0..3)
             .map(|_| {
                 let pool = pool.clone();
+                let lock = user.to_string();
                 tokio::spawn(async move {
-                    sqlx::query_scalar::<_, i64>("SELECT SLEEP(30)")
+                    sqlx::query_scalar::<_, i64>(WAITS_FOR_LOCK)
+                        .bind(lock)
                         .fetch_one(&pool)
                         .await
                 })
             })
             .collect();
-        let sleeping = "SELECT CAST(ID AS UNSIGNED) FROM information_schema.PROCESSLIST
-                        WHERE USER = ? AND INFO LIKE 'SELECT SLEEP%' ORDER BY ID";
-        let mut sessions: Vec<u64> = Vec::new();
-        for _ in 0..150 {
-            sessions = sqlx::query_scalar(sleeping)
-                .bind(USER)
+        // The account's sessions that are in a statement, whatever the server shows of it.
+        let busy = "SELECT CAST(ID AS UNSIGNED) FROM information_schema.PROCESSLIST
+                    WHERE USER = ? AND COMMAND <> 'Sleep' AND IFNULL(INFO, '') LIKE ?
+                    ORDER BY ID";
+        let running = |statement: &'static str| {
+            sqlx::query_scalar::<_, u64>(busy)
+                .bind(user)
+                .bind(statement)
                 .fetch_all(&admin)
-                .await?;
+        };
+        let mut sessions = Vec::new();
+        for _ in 0..150 {
+            sessions = running("%GET_LOCK%").await?;
             if sessions.len() == 3 {
                 break;
             }
@@ -601,54 +709,102 @@ async fn test_a_slow_statement_keeps_its_connection_when_it_is_given_up() -> Res
             sessions.len() == 3,
             "three statements should be running: {sessions:?}"
         );
+        tokio::time::sleep(older_than).await;
 
-        // Give them up, as an aborted scrape does. The server still runs them.
+        // Give them up. The server still runs them.
         for sleeper in sleepers {
             sleeper.abort();
         }
-        let mut running = sessions.len();
-        for _ in 0..100 {
-            running = sqlx::query_scalar::<_, u64>(sleeping)
-                .bind(USER)
-                .fetch_all(&admin)
-                .await?
-                .len();
-            if running == 0 {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let kept_while_running = pool.size();
+        anyhow::ensure!(
+            running("%GET_LOCK%").await?.len() == 3,
+            "inconclusive: the server ended the statements before the pool was looked at"
+        );
+
+        let mut left = 3;
+        for _ in 0..150 {
+            left = running("%").await?.len();
+            if left == 0 {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        anyhow::ensure!(
-            running == 0,
-            "the server should have stopped the statements"
-        );
+        anyhow::ensure!(left == 0, "the server should have stopped the statements");
 
-        // The pool is usable again, on the sessions it had.
-        let again = futures::future::join_all(
-            (0..3).map(|_| sqlx::query_scalar::<_, u64>("SELECT CONNECTION_ID()").fetch_one(&pool)),
-        )
-        .await;
+        let used_afterwards = sessions_once_usable(&pool).await;
         pool.close().await;
-        let mut reused = Vec::new();
-        for session in again {
-            reused.push(session.context("a query after the given-up statements failed")?);
-        }
-        reused.sort_unstable();
-        anyhow::ensure!(
-            reused == sessions,
-            "the pool should have kept its sessions {sessions:?}, it used {reused:?}"
-        );
-        Ok(())
+        let mut used_afterwards = used_afterwards?;
+        used_afterwards.sort_unstable();
+        Ok(GivenUp {
+            sessions,
+            kept_while_running,
+            used_afterwards,
+        })
     }
     .await;
 
     let dropped = sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-        "DROP USER IF EXISTS '{USER}'@'%'"
+        "DROP USER IF EXISTS '{user}'@'%'"
     )))
     .execute(&admin)
     .await;
     admin.close().await;
-    checked.and(dropped.map(|_| ()).map_err(Into::into))
+    dropped?;
+    checked
+}
+
+/// The other side of closing given-up connections: a statement that is only slow keeps
+/// its connection. `MariaDB` runs a statement on after its client disconnected, and the
+/// session counts against `MAX_USER_CONNECTIONS` meanwhile, so closing the connection at
+/// once and opening another would ask for a fourth session from an account that, as
+/// documented, allows three. The pool waits for the server to end the statement, which
+/// the statement limit of the scrape budget makes it do, and keeps the session.
+#[tokio::test]
+async fn test_a_slow_statement_keeps_its_connection_when_it_is_given_up() -> Result<()> {
+    let seen = give_up_three_slow_statements(
+        "mdbexp_pool_slots",
+        Duration::from_secs(2),
+        None,
+        Duration::ZERO,
+    )
+    .await?;
+    assert_eq!(
+        seen.kept_while_running, 3,
+        "the pool gave up connections whose statements the server still ran"
+    );
+    assert_eq!(
+        seen.used_afterwards, seen.sessions,
+        "the pool should have kept its sessions"
+    );
+    Ok(())
+}
+
+/// The same for a connection past its lifetime. The pool closed such a connection as soon
+/// as it was given back, before any test and with its statement still running; the next
+/// query then got error 1226. It is replaced only after it has answered.
+#[tokio::test]
+async fn test_an_old_connection_is_replaced_only_after_its_statement_ended() -> Result<()> {
+    let seen = give_up_three_slow_statements(
+        "mdbexp_pool_aged",
+        Duration::from_secs(4),
+        Some(Duration::from_millis(500)),
+        Duration::from_millis(700),
+    )
+    .await?;
+    assert_eq!(
+        seen.kept_while_running, 3,
+        "the pool gave up old connections whose statements the server still ran"
+    );
+    assert!(
+        seen.used_afterwards
+            .iter()
+            .all(|session| !seen.sessions.contains(session)),
+        "sessions past their lifetime should have been replaced: had {:?}, used {:?}",
+        seen.sessions,
+        seen.used_afterwards
+    );
+    Ok(())
 }
 
 #[tokio::test]

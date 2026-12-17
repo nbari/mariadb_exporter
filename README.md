@@ -294,10 +294,18 @@ on a lock past it is stopped by the server, instead of holding a thread for
 The connection of a query that was given up stays with the pool until the server has
 ended the statement, and is then used again: MariaDB runs a statement on after its client
 disconnects, and closing the connection early would open a fourth session for an account
-that allows three (`MAX_USER_CONNECTIONS 3`). A connection that still has not answered one
-second after the budget is closed, so a server that went silent cannot keep the pool's
-three connections; without that limit `/metrics` reported `mariadb_up 0` for a server that
-was reachable again.
+that allows three (`MAX_USER_CONNECTIONS 3`). A connection is closed instead when nothing
+has arrived one budget and one second after its query was given up (16 seconds with the
+default budget), so a server that went silent cannot keep the pool's three connections;
+without that limit `/metrics` reported `mariadb_up 0` for a server that was reachable
+again. Two limits remain:
+
+- A query given up while its rows were arriving does not get its connection back: the
+  driver cannot resume a result it stopped reading halfway, so that connection is closed
+  after the same wait.
+- The driver tests a connection once more after this check, without a limit. A server
+  that stops answering between the two still keeps that connection until the network
+  gives up.
 
 An aborted scrape is recorded as an abort, never as a success: every collector still in
 flight increments
