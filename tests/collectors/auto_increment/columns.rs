@@ -174,6 +174,10 @@ async fn run_in(admin: &MySqlPool, schema: &str, statements: &str) -> Result<()>
 ///
 /// - `exhausted_tiny` and `exhausted_big` have handed out their last value: the insert
 ///   that follows fails, which the test checks before it trusts the ratio of 1;
+/// - `last_big` and `last_big_unsigned` have one value left. A double cannot tell that
+///   from none left, and the ratio must still be below 1: the test inserts into them;
+/// - `cafe` and `café` are two tables that the collation of `information_schema` holds
+///   for one name, with counters and types that must not be mixed up;
 /// - `floating` has a `DOUBLE` counter, which has no last value to run into;
 /// - `no_counter`, `a_sequence` and `a_view` have no `AUTO_INCREMENT` at all;
 /// - `merged` is a MERGE table, whose counter reads 0: the counter that runs out is the
@@ -192,6 +196,11 @@ const TABLES: &str = "
     CREATE TABLE exhausted_big (id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY)
         AUTO_INCREMENT=18446744073709551614;
     INSERT INTO exhausted_big VALUES ();
+    CREATE TABLE last_big (id BIGINT AUTO_INCREMENT PRIMARY KEY) AUTO_INCREMENT=9223372036854775807;
+    CREATE TABLE last_big_unsigned (id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY)
+        AUTO_INCREMENT=18446744073709551614;
+    CREATE TABLE `cafe` (id TINYINT UNSIGNED AUTO_INCREMENT PRIMARY KEY) AUTO_INCREMENT=129;
+    CREATE TABLE `café` (id BIGINT AUTO_INCREMENT PRIMARY KEY) AUTO_INCREMENT=101;
     CREATE TABLE untouched (id INT AUTO_INCREMENT PRIMARY KEY, note VARCHAR(10));
     CREATE TABLE floating (id DOUBLE AUTO_INCREMENT PRIMARY KEY);
     CREATE TABLE no_counter (id INT PRIMARY KEY);
@@ -202,8 +211,21 @@ const TABLES: &str = "
     CREATE SEQUENCE a_sequence;
     CREATE VIEW a_view AS SELECT id FROM untouched;";
 
-/// What [`TABLES`] must read as, from the counters and the ranges of the types.
-fn expected_ratios() -> BTreeMap<String, f64> {
+/// Two tables whose names differ in case only, where the server tells such names apart.
+const CASE_PAIR: &str = "
+    CREATE TABLE Mixed_Case (id TINYINT UNSIGNED AUTO_INCREMENT PRIMARY KEY) AUTO_INCREMENT=52;
+    CREATE TABLE mixed_case (id INT AUTO_INCREMENT PRIMARY KEY) AUTO_INCREMENT=2000000001;";
+
+/// The columns of [`TABLES`] that have no value left.
+const EXHAUSTED: [&str; 2] = ["exhausted_tiny.id", "exhausted_big.id"];
+
+/// What [`TABLES`] must read as, from the counters and the ranges of the types, with
+/// [`CASE_PAIR`] when the server keeps such tables apart.
+fn expected_ratios(case_sensitive: bool) -> BTreeMap<String, f64> {
+    let case_pair = [
+        ("Mixed_Case.id", 51.0 / 255.0),
+        ("mixed_case.id", 2_000_000_000.0 / 2_147_483_647.0),
+    ];
     [
         ("exhausted_tiny.id", 1.0),
         ("half_tiny.id", 63.0 / 127.0),
@@ -218,10 +240,43 @@ fn expected_ratios() -> BTreeMap<String, f64> {
         ("exhausted_big.id", 1.0),
         ("untouched.id", 0.0),
         ("merge_part.id", 1_000.0 / 2_147_483_647.0),
+        // One value left of 2^63 or 2^64: as close to 1 as a double gets, and not 1.
+        ("last_big.id", 1.0),
+        ("last_big_unsigned.id", 1.0),
+        ("cafe.id", 128.0 / 255.0),
+        ("café.id", 100.0 / 9_223_372_036_854_775_807.0),
     ]
     .into_iter()
+    .chain(case_pair.into_iter().filter(|_| case_sensitive))
     .map(|(column, ratio)| (column.to_string(), ratio))
     .collect()
+}
+
+/// Compares what was published with `expected`: the same columns, the same ratios, and
+/// exactly 1 for the columns in `exhausted` and for no other.
+fn check_ratios(
+    ratios: &BTreeMap<String, f64>,
+    expected: &BTreeMap<String, f64>,
+    exhausted: &[&str],
+) -> Result<()> {
+    anyhow::ensure!(
+        ratios.keys().eq(expected.keys()),
+        "columns published: {:?}, expected: {:?}",
+        ratios.keys().collect::<Vec<_>>(),
+        expected.keys().collect::<Vec<_>>()
+    );
+    for (column, ratio) in ratios {
+        let wanted = expected.get(column).context("an expected column")?;
+        anyhow::ensure!(
+            (ratio - wanted).abs() < 1e-12,
+            "{column} reads {ratio}, its counter says {wanted}"
+        );
+        anyhow::ensure!(
+            (*ratio >= 1.0) == exhausted.contains(&column.as_str()),
+            "{column} reads {ratio}: 1 is for a column without a value left, and only for that"
+        );
+    }
+    Ok(())
 }
 
 /// The collector against a schema whose every counter is known.
@@ -258,9 +313,18 @@ async fn check_range_used(admin: &MySqlPool, reader: &MySqlPool, schema: &str) -
     collector.collect(reader).await?;
     anyhow::ensure!(published(&registry, schema).1 == 0);
 
+    // With `lower_case_table_names` set, names that differ only in case are one table.
+    let lower_case: u64 = sqlx::query_scalar("SELECT @@lower_case_table_names")
+        .fetch_one(admin)
+        .await?;
+    let case_sensitive = lower_case == 0;
     run_in(admin, schema, TABLES).await?;
+    if case_sensitive {
+        run_in(admin, schema, CASE_PAIR).await?;
+    }
     // A ratio of 1 claims that the next insert fails. It does.
-    for table in ["exhausted_tiny", "exhausted_big"] {
+    for column in EXHAUSTED {
+        let table = column.trim_end_matches(".id");
         let refused = run_in(admin, schema, &format!("INSERT INTO {table} VALUES ()")).await;
         anyhow::ensure!(
             refused.is_err(),
@@ -270,55 +334,62 @@ async fn check_range_used(admin: &MySqlPool, reader: &MySqlPool, schema: &str) -
 
     collector.collect(reader).await?;
     let (ratios, series) = published(&registry, schema);
-    let expected = expected_ratios();
-    anyhow::ensure!(
-        ratios.keys().eq(expected.keys()),
-        "columns published: {:?}",
-        ratios.keys().collect::<Vec<_>>()
-    );
+    let mut expected = expected_ratios(case_sensitive);
+    check_ratios(&ratios, &expected, &EXHAUSTED)?;
     // The account sees one schema, so these are all the series there are.
     anyhow::ensure!(
         series == expected.len(),
         "the account should see the fixture only"
     );
-    for (column, ratio) in &ratios {
-        let wanted = expected.get(column).context("an expected column")?;
-        anyhow::ensure!(
-            (ratio - wanted).abs() < 1e-12,
-            "{column} reads {ratio}, its counter says {wanted}"
-        );
+
+    // A ratio below 1 claims that a value is left. One is, and then none.
+    let mut exhausted = EXHAUSTED.to_vec();
+    for table in ["last_big", "last_big_unsigned"] {
+        run_in(admin, schema, &format!("INSERT INTO {table} VALUES ()"))
+            .await
+            .with_context(|| format!("{table} was expected to have one value left"))?;
+        let refused = run_in(admin, schema, &format!("INSERT INTO {table} VALUES ()")).await;
+        anyhow::ensure!(refused.is_err(), "{table} was expected to be exhausted now");
     }
+    exhausted.extend(["last_big.id", "last_big_unsigned.id"]);
+    collector.collect(reader).await?;
+    let (ratios, _) = published(&registry, schema);
+    check_ratios(&ratios, &expected, &exhausted)?;
 
     // More columns than are published: the ones closest to the end stay, the rest of the
-    // earlier snapshot goes. Thirteen more make 23; `untouched` (0), `merge_part` (1000 of
-    // 2^31 used) and the first filler (1 of 255 used) rank last.
+    // earlier snapshot goes.
     let mut fillers = String::new();
-    for n in 1..=13 {
+    for n in 1..=13_u8 {
         write!(
             fillers,
             "CREATE TABLE filler_{n:02} (id TINYINT UNSIGNED AUTO_INCREMENT PRIMARY KEY) \
              AUTO_INCREMENT={};",
             n + 1
         )?;
+        expected.insert(format!("filler_{n:02}.id"), f64::from(n) / 255.0);
     }
     run_in(admin, schema, &fillers).await?;
     collector.collect(reader).await?;
     let (ratios, series) = published(&registry, schema);
     anyhow::ensure!(series == MAX_COLUMNS, "{series} series published");
-    for left_out in ["untouched.id", "merge_part.id", "filler_01.id"] {
-        anyhow::ensure!(
-            !ratios.contains_key(left_out),
-            "{left_out} ranks below the {MAX_COLUMNS} published"
-        );
-    }
-    for kept in [
-        "exhausted_tiny.id",
-        "exhausted_big.id",
-        "filler_02.id",
-        "filler_13.id",
-    ] {
-        anyhow::ensure!(ratios.contains_key(kept), "{kept} missing: {ratios:?}");
-    }
+    // No two of the fixture's ratios are equal near the 20th place, so the columns that
+    // stay are the 20 highest.
+    let mut ranked: Vec<(&String, &f64)> = expected.iter().collect();
+    ranked.sort_by(|a, b| b.1.total_cmp(a.1));
+    let kept: std::collections::BTreeSet<&String> = ranked
+        .iter()
+        .take(MAX_COLUMNS)
+        .map(|(column, _)| *column)
+        .collect();
+    anyhow::ensure!(
+        ratios.keys().collect::<std::collections::BTreeSet<_>>() == kept,
+        "columns published: {:?}, the {MAX_COLUMNS} closest to their end: {kept:?}",
+        ratios.keys().collect::<Vec<_>>()
+    );
+    anyhow::ensure!(
+        !ratios.contains_key("untouched.id") && ratios.contains_key("filler_13.id"),
+        "an untouched column outranked one in use: {ratios:?}"
+    );
 
     // The tables are gone: so are their series.
     run_in(

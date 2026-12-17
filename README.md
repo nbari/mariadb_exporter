@@ -212,8 +212,9 @@ mariadb_exporter \
     `(AUTO_INCREMENT - 1) / last value of the column's type`: `0` for a table nothing
     was inserted into, `1` when no value is left. `TINYINT` to `BIGINT`, signed and
     unsigned, are measured; the range counted is 1 to the last value, since the counter
-    does not hand out lower ones. The value is a double, so a `BIGINT` column reads `1`
-    a few thousand values before its end.
+    does not hand out lower ones. `1` is kept for a column without a value left: a
+    `BIGINT` column close to its end, where a double can no longer follow the counter,
+    reads `0.9999999999999999` until then.
   - Only the 20 columns with the highest ratio are published, and only tables the
     exporter's account can see: `information_schema` lists nothing else.
     `--exclude-databases` applies.

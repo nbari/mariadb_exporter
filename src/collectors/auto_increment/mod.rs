@@ -90,7 +90,10 @@ impl AutoIncrementCollector {
         // underlying table is gone, say), and 0 for a MERGE table, whose counters are
         // those of the tables under it. Neither is a position: such tables get no series.
         // The type that bounds the counter is in `COLUMNS`. A table has at most one
-        // auto-increment column, so the join yields one row per table.
+        // auto-increment column, so the join yields one row per table, as long as the
+        // names are compared as bytes: under the collation of these columns `Orders` and
+        // `orders`, or `cafe` and `café`, are one name, and each of two such tables was
+        // joined to the other's column, with the wrong type for its counter.
         //
         // The ranking is computed in DOUBLE, so that it is not cut to four decimals and so
         // that a counter of 0 cannot fail an unsigned subtraction; the published ratio is
@@ -101,7 +104,8 @@ impl AutoIncrementCollector {
                     CAST(t.AUTO_INCREMENT AS UNSIGNED) AS next_value
              FROM information_schema.TABLES t
              JOIN information_schema.COLUMNS c
-               ON c.TABLE_SCHEMA = t.TABLE_SCHEMA AND c.TABLE_NAME = t.TABLE_NAME
+               ON BINARY c.TABLE_SCHEMA = BINARY t.TABLE_SCHEMA
+              AND BINARY c.TABLE_NAME = BINARY t.TABLE_NAME
              WHERE t.TABLE_SCHEMA NOT IN ({system_schemas}){user_excluded}
                AND t.AUTO_INCREMENT IS NOT NULL
                AND t.AUTO_INCREMENT > 0
@@ -125,7 +129,7 @@ impl AutoIncrementCollector {
                             ELSE 9223372036854775807e0
                           END
                       END DESC,
-                      t.TABLE_SCHEMA, t.TABLE_NAME
+                      BINARY t.TABLE_SCHEMA, BINARY t.TABLE_NAME
              LIMIT {MAX_COLUMNS}"
         );
 
@@ -204,17 +208,28 @@ fn last_value(data_type: &str, unsigned: bool) -> Option<u64> {
     Some(max)
 }
 
+/// The largest double below 1.
+const JUST_BELOW_ONE: f64 = 1.0 - f64::EPSILON / 2.0;
+
 /// The share of the type's range that is used when the next insert gets `next_value`.
 ///
 /// The counter starts at 1, so `next_value - 1` values are gone, and at `last value + 1`
 /// none is left. Values below 1 are never handed out, so the range counted is 1 to the
-/// last value. The ratio is a double: a `BIGINT` column a few thousand values from its end
-/// already reads 1.
+/// last value.
+///
+/// 1 is kept for a column without a value left. A double cannot follow a `BIGINT` counter
+/// near its end: the division already gives 1 some thousand values before it, while
+/// inserts still succeed. Such a column reads the largest double below 1 instead.
 #[allow(clippy::cast_precision_loss)]
 fn used_ratio(data_type: &str, unsigned: bool, next_value: u64) -> Option<f64> {
     let last = last_value(data_type, unsigned)?;
     let used = next_value.saturating_sub(1).min(last);
-    Some(used as f64 / last as f64)
+    let ratio = used as f64 / last as f64;
+    if used < last {
+        Some(ratio.min(JUST_BELOW_ONE))
+    } else {
+        Some(ratio)
+    }
 }
 
 impl Default for AutoIncrementCollector {
@@ -304,14 +319,12 @@ mod tests {
                 Some(1.0),
                 "{data_type} unsigned={unsigned}"
             );
-            // One value left is not exhausted, where a double can tell.
-            if data_type != "bigint" {
-                let ratio = used_ratio(data_type, unsigned, exhausted - 1);
-                assert!(
-                    ratio.is_some_and(|ratio| ratio < 1.0),
-                    "{data_type} unsigned={unsigned} with one value left: {ratio:?}"
-                );
-            }
+            // One value left is not exhausted, also where a double cannot tell.
+            let ratio = used_ratio(data_type, unsigned, exhausted - 1);
+            assert!(
+                ratio.is_some_and(|ratio| ratio < 1.0 && ratio > 0.99),
+                "{data_type} unsigned={unsigned} with one value left: {ratio:?}"
+            );
         }
     }
 
@@ -330,6 +343,15 @@ mod tests {
         assert!(unsigned.is_some_and(|ratio| ratio > 0.46 && ratio < 0.47));
         // A counter past the end is still 1, not more.
         assert_eq!(used_ratio("tinyint", false, 4_000), Some(1.0));
+        // A hundred values before the end of a BIGINT the division gives 1, and the
+        // column is not exhausted.
+        for (unsigned, last) in [(false, 9_223_372_036_854_775_807), (true, u64::MAX - 1)] {
+            let ratio = used_ratio("bigint", unsigned, last - 100);
+            assert!(
+                ratio.is_some_and(|ratio| ratio < 1.0 && ratio > 0.999_999),
+                "{ratio:?}"
+            );
+        }
     }
 
     #[test]

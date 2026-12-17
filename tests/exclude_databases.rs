@@ -15,6 +15,9 @@ use mariadb_exporter::collectors::{
 };
 use prometheus::Registry;
 use sqlx::MySqlPool;
+use sqlx::mysql::{MySqlConnectOptions, MySqlPoolOptions};
+use std::fmt::Write as _;
+use std::str::FromStr as _;
 
 const KEPT: &str = "mdbexp_exclude_kept";
 const EXCLUDED: &str = "mdbexp_exclude_skipped";
@@ -104,31 +107,63 @@ async fn check_tables(pool: &MySqlPool, case_sensitive: bool) -> Result<()> {
     Ok(())
 }
 
-/// `counted` has one value left, so it ranks among the 20 columns the collector publishes
-/// unless the server holds 20 that are closer to their end still.
+const READER: &str = "mdbexp_exclude_reader";
+
+/// A pool for an account that can read `schemas` and nothing else.
+///
+/// `information_schema` lists only what the session may see, so the 20 columns the
+/// auto-increment collector publishes are chosen among these schemas alone, whatever else
+/// the test server holds.
+async fn reader_of(admin: &MySqlPool, schemas: &[&str]) -> Result<MySqlPool> {
+    let mut statements = format!(
+        "DROP USER IF EXISTS '{READER}'@'%'; CREATE USER '{READER}'@'%' IDENTIFIED BY 'reader';"
+    );
+    for schema in schemas {
+        // `_` and `%` are wildcards in the database name of a grant.
+        let only_this_schema = schema.replace('_', "\\_").replace('%', "\\%");
+        write!(
+            statements,
+            "GRANT SELECT ON `{only_this_schema}`.* TO '{READER}'@'%';"
+        )?;
+    }
+    sqlx::raw_sql(sqlx::AssertSqlSafe(statements))
+        .execute(admin)
+        .await?;
+
+    let options = MySqlConnectOptions::from_str(&common::get_test_dsn())?
+        .username(READER)
+        .password("reader")
+        // The DSN's default database is not one the account may use.
+        .database(KEPT);
+    Ok(MySqlPoolOptions::new()
+        .max_connections(2)
+        .acquire_timeout(std::time::Duration::from_secs(5))
+        .connect_with(options)
+        .await?)
+}
+
+/// `counted` has one value left in each schema. The reader sees these schemas only, so
+/// every one of them that is not excluded must be published.
 ///
 /// Reports through `Result`, not a panic, so that the caller still drops the schemas.
-async fn check_auto_increment(pool: &MySqlPool, case_sensitive: bool) -> Result<()> {
+async fn check_auto_increment(reader: &MySqlPool, schemas: &[&str]) -> Result<()> {
     let collector = AutoIncrementCollector::new();
     let registry = Registry::new();
     collector.register_metrics(&registry)?;
-    collector.collect(pool).await?;
-    let columns = schema_labels(&registry, "mariadb_info_schema_auto_increment_used_ratio");
+    collector.collect(reader).await?;
+    let mut published = schema_labels(&registry, "mariadb_info_schema_auto_increment_used_ratio");
+    published.sort();
 
+    let mut kept: Vec<String> = schemas
+        .iter()
+        .filter(|schema| **schema != EXCLUDED)
+        .map(ToString::to_string)
+        .collect();
+    kept.sort();
     anyhow::ensure!(
-        !columns.iter().any(|s| s == EXCLUDED),
-        "an excluded schema was published: {columns:?}"
+        published == kept,
+        "schemas published: {published:?}, expected all but {EXCLUDED}: {kept:?}"
     );
-    if columns.len() < 20 {
-        anyhow::ensure!(
-            columns.iter().any(|s| s == KEPT),
-            "{KEPT} missing: {columns:?}"
-        );
-        anyhow::ensure!(
-            !case_sensitive || columns.iter().any(|s| s == KEPT_CASE),
-            "{KEPT_CASE} differs only in case and must be kept: {columns:?}"
-        );
-    }
     Ok(())
 }
 
@@ -150,9 +185,22 @@ async fn excluded_databases_are_left_out_of_table_metrics() -> Result<()> {
 
     create_schemas(&pool, schemas).await?;
     let checked = check_tables(&pool, case_sensitive).await;
-    let checked = checked.and(check_auto_increment(&pool, case_sensitive).await);
+    let auto_increment = async {
+        let reader = reader_of(&pool, schemas).await?;
+        let checked = check_auto_increment(&reader, schemas).await;
+        reader.close().await;
+        checked
+    }
+    .await;
+    let checked = checked.and(auto_increment);
+    let user_dropped = sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "DROP USER IF EXISTS '{READER}'@'%'"
+    )))
+    .execute(&pool)
+    .await;
     drop_schemas(&pool, schemas).await?;
     pool.close().await;
+    user_dropped?;
     checked
 }
 
