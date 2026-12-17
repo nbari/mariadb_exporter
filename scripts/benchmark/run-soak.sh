@@ -197,6 +197,7 @@ ensure_exporter() {
         --collector.default --collector.exporter --collector.innodb \
         --collector.replication --collector.locks --collector.metadata \
         --collector.schema --collector.auto_increment --collector.activity \
+        --collector.index_usage \
         --collector.userstat \
         --collector.query_response_time \
         --collector.statements --collector.tls --collector.system \

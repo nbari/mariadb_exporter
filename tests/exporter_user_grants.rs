@@ -30,6 +30,7 @@ const PRIVILEGED_STATEMENTS: &[&str] = &[
     "SHOW REPLICA STATUS",
     "SELECT COUNT(*) FROM information_schema.PROCESSLIST",
     "SELECT COUNT(*) FROM information_schema.INNODB_TRX",
+    "SELECT COUNT(*) FROM mysql.innodb_index_stats",
     "SELECT COUNT(*) FROM information_schema.tables",
 ];
 

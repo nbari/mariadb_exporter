@@ -65,7 +65,8 @@ ENV MARIADB_EXPORTER_PORT="9306"
 #   Put a TLS-terminating proxy in front of it if the scrape must be encrypted.
 
 # Optional: leave databases out of the table metrics (--collector.schema,
-# --collector.auto_increment) and the top statement digests (--collector.statements);
+# --collector.auto_increment, --collector.index_usage) and the top statement digests
+# (--collector.statements);
 # names are exact and case-sensitive
 # ENV MARIADB_EXPORTER_EXCLUDE_DATABASES="staging,scratch"
 

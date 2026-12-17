@@ -10371,6 +10371,461 @@
         "x": 0,
         "y": 368
       },
+      "id": 2400,
+      "title": "Index Usage (requires --collector.index_usage)",
+      "type": "row",
+      "panels": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "description": "GOAL: See how many indexes nothing has read. Counted are non-unique BTREE and HASH indexes without a read; primary keys and unique indexes enforce a constraint whether read or not and are left out. Counted since the source began to count: the server started, userstat was switched on, or the statistics were flushed. The server does not say when that was. An index that looks unused shortly after a restart proves nothing: wait for a full business cycle (month end, reports) before dropping one. An index that only backs a foreign key reads as unused too; the server refuses to drop it. ACTIONS: List the candidates in the panel below, then drop them one at a time, or make one IGNORED first to see whether a query plan suffers.",
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "thresholds"
+              },
+              "mappings": [],
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "text",
+                    "value": null
+                  }
+                ]
+              },
+              "unit": "short"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 4,
+            "w": 6,
+            "x": 0,
+            "y": 369
+          },
+          "id": 2401,
+          "options": {
+            "colorMode": "value",
+            "graphMode": "none",
+            "justifyMode": "auto",
+            "orientation": "auto",
+            "reduceOptions": {
+              "values": false,
+              "calcs": [
+                "lastNotNull"
+              ],
+              "fields": ""
+            },
+            "textMode": "value"
+          },
+          "pluginVersion": "10.0.0",
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "expr": "mariadb_index_usage_unused_indexes{job=\"$job\", instance=\"$instance\"}",
+              "legendFormat": "unused",
+              "refId": "A",
+              "instant": true
+            }
+          ],
+          "title": "Unused Indexes",
+          "type": "stat"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "description": "Where the reads per index come from: userstat (information_schema.INDEX_STATISTICS, while @@userstat is on) or performance_schema (table_io_waits_summary_by_index_usage). Empty when neither counts for every table: userstat is off and the Performance Schema is off, has lost tables, or is set up to leave tables out. The row then shows nothing rather than every index as unused.",
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "thresholds"
+              },
+              "mappings": [],
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "text",
+                    "value": null
+                  }
+                ]
+              }
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 4,
+            "w": 6,
+            "x": 6,
+            "y": 369
+          },
+          "id": 2402,
+          "options": {
+            "colorMode": "value",
+            "graphMode": "none",
+            "justifyMode": "auto",
+            "orientation": "auto",
+            "reduceOptions": {
+              "values": false,
+              "calcs": [
+                "lastNotNull"
+              ],
+              "fields": ""
+            },
+            "textMode": "name"
+          },
+          "pluginVersion": "10.0.0",
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "expr": "mariadb_index_usage_source_info{job=\"$job\", instance=\"$instance\"}",
+              "legendFormat": "{{source}}",
+              "refId": "A",
+              "instant": true
+            }
+          ],
+          "title": "Source of the Reads",
+          "type": "stat"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "description": "GOAL: See the number of unused indexes fall as the workload touches them after a restart, and settle. Where it settles is the number of candidates. A step up is a new index nobody uses yet, or a restart of the server.",
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "axisCenteredZero": false,
+                "axisColorMode": "text",
+                "axisLabel": "",
+                "axisPlacement": "auto",
+                "barAlignment": 0,
+                "drawStyle": "line",
+                "fillOpacity": 10,
+                "gradientMode": "none",
+                "hideFrom": {
+                  "tooltip": false,
+                  "viz": false,
+                  "legend": false
+                },
+                "lineInterpolation": "linear",
+                "lineWidth": 2,
+                "pointSize": 5,
+                "scaleDistribution": {
+                  "type": "linear"
+                },
+                "showPoints": "never",
+                "spanNulls": false,
+                "stacking": {
+                  "group": "A",
+                  "mode": "none"
+                },
+                "thresholdsStyle": {
+                  "mode": "off"
+                }
+              },
+              "mappings": [],
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green",
+                    "value": null
+                  }
+                ]
+              },
+              "unit": "short",
+              "min": 0
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 4,
+            "w": 12,
+            "x": 12,
+            "y": 369
+          },
+          "id": 2403,
+          "options": {
+            "legend": {
+              "calcs": [
+                "max",
+                "min",
+                "lastNotNull"
+              ],
+              "displayMode": "table",
+              "placement": "right",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "none"
+            }
+          },
+          "pluginVersion": "9.5.0",
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "expr": "mariadb_index_usage_unused_indexes{job=\"$job\", instance=\"$instance\"}",
+              "legendFormat": "unused indexes",
+              "refId": "A"
+            }
+          ],
+          "title": "Unused Indexes Over Time",
+          "type": "timeseries"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "description": "GOAL: See which unused indexes cost the most disk and buffer pool, and write time on every insert, update and delete. The 20 largest are shown; the size is InnoDB's persistent statistics, as old as the last ANALYZE or automatic recalculation, and summed over the partitions of a table. Unused indexes of other engines are counted, not listed. Counted since the source began to count: the server started, userstat was switched on, or the statistics were flushed. The server does not say when that was.",
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "thresholds"
+              },
+              "mappings": [],
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "blue",
+                    "value": null
+                  }
+                ]
+              },
+              "unit": "bytes"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 10,
+            "w": 12,
+            "x": 0,
+            "y": 373
+          },
+          "id": 2404,
+          "options": {
+            "displayMode": "gradient",
+            "minVizWidth": 0,
+            "minVizHeight": 10,
+            "orientation": "horizontal",
+            "reduceOptions": {
+              "values": false,
+              "calcs": [
+                "lastNotNull"
+              ],
+              "fields": ""
+            },
+            "showUnfilled": true,
+            "text": {
+              "valueSize": 14
+            }
+          },
+          "pluginVersion": "10.0.0",
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "expr": "sort_desc(mariadb_index_usage_unused_index_size_bytes{job=\"$job\", instance=\"$instance\"})",
+              "legendFormat": "{{schema}}.{{table}}.{{index}}",
+              "refId": "A",
+              "instant": true
+            }
+          ],
+          "title": "Largest Unused Indexes",
+          "type": "bargauge"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "description": "GOAL: See which indexes carry the workload: the 20 with the most rows read through them. Counted since the source began to count: the server started, userstat was switched on, or the statistics were flushed. The server does not say when that was. A full-text search and the checks of a foreign key are not counted as reads.",
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "thresholds"
+              },
+              "mappings": [],
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "blue",
+                    "value": null
+                  }
+                ]
+              },
+              "unit": "short"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 10,
+            "w": 12,
+            "x": 12,
+            "y": 373
+          },
+          "id": 2405,
+          "options": {
+            "displayMode": "gradient",
+            "minVizWidth": 0,
+            "minVizHeight": 10,
+            "orientation": "horizontal",
+            "reduceOptions": {
+              "values": false,
+              "calcs": [
+                "lastNotNull"
+              ],
+              "fields": ""
+            },
+            "showUnfilled": true,
+            "text": {
+              "valueSize": 14
+            }
+          },
+          "pluginVersion": "10.0.0",
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "expr": "sort_desc(mariadb_index_usage_rows_read_total{job=\"$job\", instance=\"$instance\"})",
+              "legendFormat": "{{schema}}.{{table}}.{{index}}",
+              "refId": "A",
+              "instant": true
+            }
+          ],
+          "title": "Most-Read Indexes",
+          "type": "bargauge"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "description": "GOAL: See which indexes are being read right now. Only the 20 most-read indexes have a series, so an index that enters or leaves that list starts or ends here. ACTIONS: A primary key or index whose rate jumps is the first place to look for a new or changed query.",
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "axisCenteredZero": false,
+                "axisColorMode": "text",
+                "axisLabel": "",
+                "axisPlacement": "auto",
+                "barAlignment": 0,
+                "drawStyle": "line",
+                "fillOpacity": 10,
+                "gradientMode": "none",
+                "hideFrom": {
+                  "tooltip": false,
+                  "viz": false,
+                  "legend": false
+                },
+                "lineInterpolation": "linear",
+                "lineWidth": 2,
+                "pointSize": 5,
+                "scaleDistribution": {
+                  "type": "linear"
+                },
+                "showPoints": "never",
+                "spanNulls": false,
+                "stacking": {
+                  "group": "A",
+                  "mode": "none"
+                },
+                "thresholdsStyle": {
+                  "mode": "off"
+                }
+              },
+              "mappings": [],
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green",
+                    "value": null
+                  }
+                ]
+              },
+              "unit": "rps",
+              "min": 0
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 24,
+            "x": 0,
+            "y": 383
+          },
+          "id": 2406,
+          "options": {
+            "legend": {
+              "calcs": [
+                "max",
+                "min",
+                "lastNotNull"
+              ],
+              "displayMode": "table",
+              "placement": "right",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "none"
+            }
+          },
+          "pluginVersion": "9.5.0",
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "expr": "rate(mariadb_index_usage_rows_read_total{job=\"$job\", instance=\"$instance\"}[5m])",
+              "legendFormat": "{{schema}}.{{table}}.{{index}}",
+              "refId": "A"
+            }
+          ],
+          "title": "Rows Read per Second by Index",
+          "type": "timeseries"
+        }
+      ]
+    },
+    {
+      "collapsed": true,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 369
+      },
       "id": 200,
       "panels": [
         {
@@ -10453,7 +10908,7 @@
             "h": 8,
             "w": 8,
             "x": 0,
-            "y": 369
+            "y": 370
           },
           "id": 201,
           "options": {
@@ -10559,7 +11014,7 @@
             "h": 8,
             "w": 8,
             "x": 8,
-            "y": 369
+            "y": 370
           },
           "id": 202,
           "options": {
@@ -10669,7 +11124,7 @@
             "h": 8,
             "w": 8,
             "x": 16,
-            "y": 369
+            "y": 370
           },
           "id": 2004,
           "options": {
@@ -10755,7 +11210,7 @@
             "h": 8,
             "w": 12,
             "x": 0,
-            "y": 377
+            "y": 378
           },
           "id": 2003,
           "options": {
@@ -10851,7 +11306,7 @@
             "h": 12,
             "w": 12,
             "x": 12,
-            "y": 377
+            "y": 378
           },
           "id": 204,
           "options": {
@@ -10928,7 +11383,7 @@
             "h": 4,
             "w": 12,
             "x": 0,
-            "y": 385
+            "y": 386
           },
           "id": 1011,
           "options": {
@@ -11000,7 +11455,7 @@
             "h": 4,
             "w": 8,
             "x": 0,
-            "y": 389
+            "y": 390
           },
           "id": 203,
           "options": {
@@ -11060,7 +11515,7 @@
             "h": 4,
             "w": 8,
             "x": 8,
-            "y": 389
+            "y": 390
           },
           "id": 2001,
           "options": {
@@ -11119,7 +11574,7 @@
             "h": 4,
             "w": 8,
             "x": 16,
-            "y": 389
+            "y": 390
           },
           "id": 2002,
           "options": {

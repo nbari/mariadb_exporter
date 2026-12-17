@@ -1,17 +1,19 @@
-//! `--exclude-databases` keeps the named schemas out of the schema, auto-increment and
-//! statements collectors, matching names exactly and case-sensitively.
+//! `--exclude-databases` keeps the named schemas out of the schema, auto-increment, index
+//! usage and statements collectors, matching names exactly and case-sensitively.
 //!
 //! The exclusion list is process-wide and can be set only once, so this is its own test
 //! binary. The schema half creates and drops throwaway schemas on the test server; the
 //! digest half seeds statement digests, so it runs on a disposable container of its own
-//! and never touches the test server's statistics.
+//! and never touches the test server's statistics. The index usage collector is checked
+//! there too: that server has a source of reads whatever the test server is set up with,
+//! and holds no other schema.
 
 mod common;
 
 use anyhow::Result;
 use mariadb_exporter::collectors::{
-    Collector, auto_increment::AutoIncrementCollector, schema::SchemaCollector,
-    statements::StatementsCollector, util::set_excluded_databases,
+    Collector, auto_increment::AutoIncrementCollector, index_usage::IndexUsageCollector,
+    schema::SchemaCollector, statements::StatementsCollector, util::set_excluded_databases,
 };
 use prometheus::Registry;
 use sqlx::MySqlPool;
@@ -30,7 +32,9 @@ async fn create_schemas(pool: &MySqlPool, schemas: &[&str]) -> Result<()> {
             "CREATE DATABASE IF NOT EXISTS `{schema}`;
              CREATE TABLE IF NOT EXISTS `{schema}`.probe (id INT PRIMARY KEY);
              CREATE TABLE IF NOT EXISTS `{schema}`.counted
-                 (id TINYINT UNSIGNED AUTO_INCREMENT PRIMARY KEY) AUTO_INCREMENT=255;"
+                 (id TINYINT UNSIGNED AUTO_INCREMENT PRIMARY KEY) AUTO_INCREMENT=255;
+             CREATE TABLE IF NOT EXISTS `{schema}`.indexed
+                 (id INT PRIMARY KEY, v INT, KEY by_v (v)) ENGINE=InnoDB;"
         )))
         .execute(pool)
         .await?;
@@ -167,6 +171,62 @@ async fn check_auto_increment(reader: &MySqlPool, schemas: &[&str]) -> Result<()
     Ok(())
 }
 
+/// In every schema `indexed` is read once by its primary key, and `indexed.by_v` never.
+/// On a server that holds these schemas only, the indexes that are read and the ones that
+/// are unused are exactly those of the schemas that are not excluded: listed by name, and
+/// counted.
+///
+/// The read in the excluded schema matters: the source has counted it, and it must not
+/// come back as a read of an index the collector has no name for.
+async fn check_index_usage(pool: &MySqlPool, schemas: &[&str]) -> Result<()> {
+    for schema in schemas {
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "INSERT IGNORE INTO `{schema}`.indexed VALUES (1, 1);
+             SELECT v FROM `{schema}`.indexed WHERE id = 1;"
+        )))
+        .execute(pool)
+        .await?;
+    }
+
+    let collector = IndexUsageCollector::new();
+    let registry = Registry::new();
+    collector.register_metrics(&registry)?;
+    collector.collect(pool).await?;
+
+    let mut kept: Vec<String> = schemas
+        .iter()
+        .filter(|schema| **schema != EXCLUDED)
+        .map(ToString::to_string)
+        .collect();
+    kept.sort();
+    let mut read = schema_labels(&registry, "mariadb_index_usage_rows_read_total");
+    read.sort();
+    anyhow::ensure!(
+        read == kept,
+        "schemas with an index that is read: {read:?}, expected all but {EXCLUDED}: {kept:?}"
+    );
+    let mut published = schema_labels(&registry, "mariadb_index_usage_unused_index_size_bytes");
+    published.sort();
+    anyhow::ensure!(
+        published == kept,
+        "schemas with an unused index: {published:?}, expected all but {EXCLUDED}: {kept:?}"
+    );
+
+    let counted: Vec<f64> = registry
+        .gather()
+        .iter()
+        .filter(|family| family.name() == "mariadb_index_usage_unused_indexes")
+        .flat_map(|family| family.get_metric().iter())
+        .map(|metric| metric.get_gauge().value())
+        .collect();
+    let expected = f64::from(u32::try_from(kept.len())?);
+    anyhow::ensure!(
+        counted == [expected],
+        "unused indexes counted: {counted:?}, expected {expected}"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn excluded_databases_are_left_out_of_table_metrics() -> Result<()> {
     set_excluded_databases(vec![EXCLUDED.to_string()]);
@@ -205,11 +265,11 @@ async fn excluded_databases_are_left_out_of_table_metrics() -> Result<()> {
 }
 
 #[tokio::test]
-async fn excluded_databases_are_left_out_of_top_digests() -> Result<()> {
+async fn excluded_databases_are_left_out_of_top_digests_and_index_usage() -> Result<()> {
     set_excluded_databases(vec![EXCLUDED.to_string()]);
 
     let Some((_container, pool)) = common::containers::isolated_mariadb(
-        "excluded_databases_are_left_out_of_top_digests",
+        "excluded_databases_are_left_out_of_top_digests_and_index_usage",
         &["--performance-schema=ON"],
     )
     .await?
@@ -235,7 +295,9 @@ async fn excluded_databases_are_left_out_of_top_digests() -> Result<()> {
     statements.register_metrics(&registry)?;
     statements.collect(&pool).await?;
     let digests = schema_labels(&registry, "mariadb_perf_schema_digest_latency_seconds");
+    let index_usage = check_index_usage(&pool, schemas).await;
     pool.close().await;
+    index_usage?;
 
     assert!(
         !digests.iter().any(|s| s == EXCLUDED),

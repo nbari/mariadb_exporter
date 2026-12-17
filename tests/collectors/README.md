@@ -71,6 +71,13 @@ cargo test --test collectors_tests activity
 cargo test --test activity_sessions   # sessions in known states; a binary of its own
 ```
 
+**Index usage collector**
+
+```bash
+cargo test --test collectors_tests index_usage
+cargo test --test index_usage_sources   # each source on a server of its own
+```
+
 **Auto-increment collector**
 
 ```bash

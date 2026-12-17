@@ -265,6 +265,23 @@ fn dashboard_has_activity_row() {
     }
 }
 
+/// Every metric of `--collector.index_usage` is charted in its row.
+#[test]
+fn dashboard_has_index_usage_row() {
+    let metrics = metrics_of_opt_in_row("--collector.index_usage");
+    for expected in [
+        "mariadb_index_usage_rows_read_total",
+        "mariadb_index_usage_unused_indexes",
+        "mariadb_index_usage_unused_index_size_bytes",
+        "mariadb_index_usage_source_info",
+    ] {
+        assert!(
+            metrics.contains(expected),
+            "the index_usage row should chart {expected}"
+        );
+    }
+}
+
 #[test]
 fn dashboard_is_tagged_with_the_crate_version() {
     let dashboard = load_dashboard();

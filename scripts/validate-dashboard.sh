@@ -59,6 +59,7 @@ EXPORTER_LOG="/tmp/validate_dashboard_exporter.log"
     --collector.schema \
     --collector.auto_increment \
     --collector.activity \
+    --collector.index_usage \
     --collector.replication \
     --collector.locks \
     --collector.metadata \
@@ -124,6 +125,10 @@ echo "✓  Step 5: Validating dashboard metrics..."
 # in the code — the dashboard tests in `tests/dashboard_comprehensive.rs` check that — but
 # their presence in a live scrape depends on the server.
 cat > /tmp/validate_dashboard_optional.txt << 'EOF'
+mariadb_index_usage_rows_read_total
+mariadb_index_usage_source_info
+mariadb_index_usage_unused_index_size_bytes
+mariadb_index_usage_unused_indexes
 mariadb_info_schema_auto_increment_used_ratio
 mariadb_info_schema_processlist_sessions
 mariadb_info_schema_processlist_sessions_by_user

@@ -3,6 +3,7 @@ pub mod auto_increment;
 pub mod common;
 pub mod connection;
 pub mod default;
+pub mod index_usage;
 pub mod innodb;
 pub mod locks;
 pub mod metadata;

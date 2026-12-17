@@ -129,6 +129,7 @@ Collectors are toggled with `--collector.<name>` or `--no-collector.<name>`.
 * `--collector.schema` – Table size, row estimates and allocated-but-unused space (`DATA_FREE`) for the largest 20 non-system tables.
 * `--collector.auto_increment` – How much of its type's range each `AUTO_INCREMENT` column has used, for the 20 columns closest to the end. At `1` the next insert into the table fails.
 * `--collector.activity` – Sessions by command and state, sessions per account (top 20), the longest-running statement, and open InnoDB transactions: by state, the oldest, how many are older than 1, 5 and 60 minutes, and how many sessions sit idle inside one.
+* `--collector.index_usage` – Which indexes are read and which are not: rows read through the 20 most-read indexes, the number of non-unique indexes without a read, and the size of the 20 largest of those. From `INDEX_STATISTICS` (`@@userstat=1`) or `performance_schema`.
 * `--collector.replication` – Replica role/lag/thread status, relay log size/pos, binlog file count, and per-channel replication metrics for multi-source replicas.
 * `--collector.locks` – Metadata/table lock waits from `performance_schema`.
 * `--collector.metadata` – `metadata_lock_info` table counts.
@@ -163,6 +164,7 @@ mariadb_exporter \
   --collector.schema \
   --collector.auto_increment \
   --collector.activity \
+  --collector.index_usage \
   --collector.replication \
   --collector.locks \
   --collector.metadata \
@@ -186,6 +188,7 @@ mariadb_exporter \
   --collector.schema \
   --collector.auto_increment \
   --collector.activity \
+  --collector.index_usage \
   --collector.replication \
   --collector.locks \
   --collector.metadata \
@@ -261,6 +264,37 @@ mariadb_exporter \
     since the server last started.
   - Example alerts: `mariadb_info_schema_innodb_trx_oldest_transaction_seconds > 600`,
     `sum(mariadb_info_schema_processlist_sessions{state="waiting_for_metadata_lock"}) > 5`.
+- `index_usage` – Needs a source that counts reads per index for every table, and
+  publishes nothing without one:
+  - `information_schema.INDEX_STATISTICS` while `@@userstat=1`
+    (`mariadb_index_usage_source_info{source="userstat"}`), else
+  - `performance_schema.table_io_waits_summary_by_index_usage`
+    (`source="performance_schema"`), while the Performance Schema is on with its
+    default table instrumentation, watches every table (`setup_objects`) and has not
+    run out of room for tables (`Performance_schema_table_instances_lost`,
+    `..._table_handles_lost` and `..._index_stat_lost` at 0).
+
+  It also reads `information_schema.STATISTICS`, which opens every table (as the
+  `schema` collector does), and `mysql.innodb_index_stats` for the sizes; `SELECT` on
+  `*.*` covers both (included in recommended setup). `--exclude-databases` applies.
+  - `mariadb_index_usage_rows_read_total{schema,table,index}`: rows read through the
+    index, for the 20 most-read.
+  - `mariadb_index_usage_unused_indexes`: indexes without a read. Counted are
+    non-unique `BTREE` and `HASH` indexes; primary keys and unique indexes enforce a
+    constraint whether they are read or not.
+  - `mariadb_index_usage_unused_index_size_bytes{schema,table,index}`: the 20 largest
+    of them, by InnoDB's persistent statistics (as old as the last `ANALYZE` or
+    automatic recalculation; summed over partitions). Unused indexes of other engines
+    are counted, not listed.
+  - **"Without a read" means since the source began to count**: since the server
+    started, `userstat` was switched on, or the statistics were reset
+    (`FLUSH INDEX_STATISTICS`, `TRUNCATE` of the summary table). The server does not
+    say when that was. Let a full business cycle pass (month end, reports) before
+    dropping an index, and consider `ALTER TABLE ... ALTER INDEX ... IGNORED` first.
+  - Not counted as reads by either source (measured on 11.4): a full-text search, so
+    `FULLTEXT` indexes are left out of the unused ones; and the checks of a foreign
+    key, so an index that only backs one reads as unused (the server refuses to drop
+    it).
 - `locks`, `metadata` – Require `performance_schema` enabled
 - `userstat` – Requires `@@userstat=1` and `USER_STATISTICS` enabled
 - `system` – Reads the OS, not the database. Only enable it when the exporter runs on the same host as `MariaDB`; on managed services (RDS, SkySQL, …) it would describe the exporter's host instead
@@ -513,6 +547,7 @@ mariadb_exporter
 │   ├── config.rs
 │   ├── default
 │   ├── exporter
+│   ├── index_usage
 │   ├── innodb
 │   ├── locks
 │   ├── metadata

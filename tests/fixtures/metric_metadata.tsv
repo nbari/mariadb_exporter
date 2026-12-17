@@ -83,6 +83,10 @@ mariadb_global_variables_have_openssl	gauge	Server built with OpenSSL (1/0)
 mariadb_global_variables_have_ssl	gauge	Server has SSL available (1/0)
 mariadb_global_variables_max_connections	gauge	Maximum number of simultaneous client connections allowed
 mariadb_global_variables_performance_schema	gauge	Performance schema enabled (1/0)
+mariadb_index_usage_rows_read_total	gauge	Rows read through an index since the source began to count, for the 20 most-read indexes
+mariadb_index_usage_source_info	gauge	Where the reads per index come from: userstat or performance_schema
+mariadb_index_usage_unused_index_size_bytes	gauge	Size of the 20 largest unused indexes, from InnoDB's persistent statistics
+mariadb_index_usage_unused_indexes	gauge	Non-unique BTREE and HASH indexes without a read since the source began to count (server start, userstat switched on, or a flush)
 mariadb_info_schema_auto_increment_used_ratio	gauge	Share of the column type's range that AUTO_INCREMENT has used, for the columns closest to the end; at 1 the next insert fails
 mariadb_info_schema_innodb_trx_idle_sessions	gauge	Sessions that are idle inside an open InnoDB transaction
 mariadb_info_schema_innodb_trx_oldest_transaction_seconds	gauge	Age of the oldest open InnoDB transaction; 0 when none is open

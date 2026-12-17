@@ -40,6 +40,16 @@ and release history through 0.12.0.
   are left out. Needs `PROCESS`; without it nothing is published. The dashboard has a
   row for it.
 
+- `--collector.index_usage` (opt-in) shows which indexes are read and which are not:
+  rows read through the 20 most-read indexes (`mariadb_index_usage_rows_read_total`),
+  the number of non-unique indexes without a read
+  (`mariadb_index_usage_unused_indexes`) and the size of the 20 largest of those
+  (`mariadb_index_usage_unused_index_size_bytes`). The reads come from
+  `INDEX_STATISTICS` while `userstat` is on, else from the Performance Schema
+  (`mariadb_index_usage_source_info` says which); when neither counts for every table,
+  nothing is published. "Unused" means since the source began to count, which the
+  server does not date. `--exclude-databases` applies. The dashboard has a row for it.
+
 ### Fixed
 
 - The documented exporter user can read the replica status again. The README, the setup
