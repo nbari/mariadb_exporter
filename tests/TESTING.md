@@ -230,6 +230,28 @@ Set `DOCKER_HOST` to a Docker/Podman socket if needed. The test skips locally on
 when no runtime is available and it has not been explicitly required; CI requires
 the runtime. Existing databases and certificates are not modified.
 
+## A Server That Stops Answering
+
+`tests/connectivity_failure.rs` puts a small relay between the exporter and the test
+server. It forwards the MariaDB protocol packet by packet and, while it is told to
+stall, withholds the packets that match (`Hold::Pings`, `Hold::VersionQueries`): the
+server has accepted the connection and then, as far as the exporter can tell, says
+nothing. The relay counts the connections it held and those the exporter closed.
+
+Use it for anything that must not wait without a limit or keep a pool slot: the startup
+version lookup, `/health`, a scrape aborted on its budget. Two rules for such tests:
+
+- Assert recovery with a deadline to poll against (`eventually_answers`), not with one
+  request: what the tests guard against never recovers, and a busy CI runner needs a
+  moment.
+- A statement the exporter gives up is not the same as a silent server. The server runs
+  it on, and its session counts against `MAX_USER_CONNECTIONS`; a fix that closes
+  connections eagerly must be checked against
+  `test_a_slow_statement_keeps_its_connection_when_it_is_given_up`.
+
+The relay needs a TCP DSN without TLS; with a Unix-socket DSN these tests skip with a
+message.
+
 ## Common Pitfalls and Solutions
 
 ### 1. Type Mismatches (CRITICAL)

@@ -38,6 +38,17 @@ and release history through 0.12.0.
   connection of its own, and every scrape reads the version again.
 - `/health` now sends `Content-Type: application/json` with its JSON body, and answers
   `HEAD` with the length and type that `GET` returns.
+- `/health` answers within two seconds. The limit covered getting a connection but not
+  the ping on it, so a server that accepted the connection and then stayed silent kept
+  the request open until the client left.
+- Queries that are given up no longer cost the pool its connections. A stalled health
+  probe, or a scrape aborted on `--scrape.timeout-ms`, left a connection that was tested
+  without a limit before it was taken back; against a silent server three of them held
+  all three connections, and `/metrics` reported `mariadb_up 0` for a server that was
+  reachable again. The connection of an unanswered health ping is now closed at once,
+  and any other is closed if it has not answered one second after the scrape budget. A
+  statement that is only slow keeps its connection until the server ends it, so the
+  exporter still uses at most three sessions.
 - The `Containerfile` no longer suggests `MARIADB_EXPORTER_TLS_CERT` and
   `MARIADB_EXPORTER_TLS_KEY`. The exporter never read them, so setting them left a
   plaintext listener without a warning. TLS towards MariaDB is set in the DSN; the

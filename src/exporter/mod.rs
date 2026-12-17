@@ -37,6 +37,10 @@ const POOL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 /// the version again, so giving up here loses nothing.
 const STARTUP_VERSION_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// How long past the scrape budget a connection may take to answer when the pool takes
+/// it back; see [`answers_before_release`].
+const RELEASE_GRACE: Duration = Duration::from_secs(1);
+
 mod handlers;
 mod shutdown;
 #[cfg(feature = "telemetry")]
@@ -107,13 +111,15 @@ pub async fn new(
 /// Builds the shared, lazily connected pool.
 ///
 /// Every connection bounds its own statements on the server to `scrape_timeout`; see
-/// [`apply_session_bounds`].
+/// [`apply_session_bounds`]. A connection that is given back is tested with a limit; see
+/// [`answers_before_release`].
 ///
 /// # Errors
 ///
 /// Returns an error if the DSN cannot be parsed.
 pub fn connect_pool(dsn: &SecretString, scrape_timeout: Duration) -> Result<sqlx::MySqlPool> {
     let db_dsn = dsn.expose_secret().to_string();
+    let release_timeout = scrape_timeout.saturating_add(RELEASE_GRACE);
 
     let pool = MySqlPoolOptions::new()
         .min_connections(0)
@@ -127,6 +133,7 @@ pub fn connect_pool(dsn: &SecretString, scrape_timeout: Duration) -> Result<sqlx
                 Ok(())
             })
         })
+        .after_release(move |conn, _meta| Box::pin(answers_before_release(conn, release_timeout)))
         .connect_lazy(&db_dsn)?;
 
     info!("Database pool initialized (lazy)");
@@ -134,10 +141,54 @@ pub fn connect_pool(dsn: &SecretString, scrape_timeout: Duration) -> Result<sqlx
     Ok(pool)
 }
 
+/// Tests a connection the pool is taking back, and gives up after `limit`.
+///
+/// The pool does this test itself, with a ping that has no limit, and keeps the
+/// connection's slot until the ping returns. A connection that comes back because a query
+/// on it was given up (a scrape aborted on `--scrape.timeout-ms`, a client that left) may
+/// be on a server that no longer answers: that ping then held the slot until TCP gave up,
+/// and three of them left `/metrics` without a connection for a server that was reachable
+/// again. An error here makes the pool close the connection instead.
+///
+/// The limit is not short on purpose. A statement that is only slow runs on after its
+/// client disconnects, and its session counts against the account's
+/// `MAX_USER_CONNECTIONS` until it ends: closing such a connection at once and opening
+/// another would exceed the three connections the documented account allows. The ping
+/// first reads the answer of the statement that was given up, and the server stops that
+/// statement after the scrape budget ([`apply_session_bounds`]), so a connection gets
+/// that long, and [`RELEASE_GRACE`] on top, before it counts as silent.
+///
+/// When the server did stop the statement, that answer is an error, and the ping reports
+/// it instead of sending its own packet. The connection is in step again at that point,
+/// so it is asked once more and kept if it answers: the session stays and nothing has to
+/// be opened in its place.
+async fn answers_before_release(
+    conn: &mut sqlx::MySqlConnection,
+    limit: Duration,
+) -> Result<bool, sqlx::Error> {
+    let answers = async {
+        match conn.ping().await {
+            Err(sqlx::Error::Database(error)) => {
+                debug!(%error, "a statement that was given up ended with an error");
+                conn.ping().await
+            }
+            answer => answer,
+        }
+    };
+    match tokio::time::timeout(limit, answers).await {
+        Ok(Ok(())) => Ok(true),
+        Ok(Err(error)) => Err(error),
+        Err(_) => Err(sqlx::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("no answer within {limit:?} when the connection was given back"),
+        ))),
+    }
+}
+
 /// Bounds every statement of this connection on the server side.
 ///
-/// When a scrape exceeds `--scrape.timeout-ms` the exporter drops its futures and closes
-/// the socket, but the server thread runs on until its statement finishes. One blocked on a
+/// When a scrape exceeds `--scrape.timeout-ms` the exporter drops its futures, but the
+/// server thread runs on until its statement finishes. One blocked on a
 /// metadata lock, such as an `information_schema` read during an `ALTER TABLE` or
 /// `FLUSH TABLES WITH READ LOCK`, would wait up to `lock_wait_timeout`, a day by default,
 /// and repeated scrapes would pile such threads up towards `max_connections`. So

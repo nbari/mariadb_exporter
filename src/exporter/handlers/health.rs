@@ -6,7 +6,8 @@ use axum::{
     response::{IntoResponse, Json},
 };
 use serde::{Deserialize, Serialize};
-use sqlx::{Connection, MySqlPool};
+use sqlx::{Connection, MySql, MySqlPool, pool::PoolConnection};
+use std::time::Duration;
 use tracing::{debug, error, info_span, instrument};
 use tracing_futures::Instrument as _;
 
@@ -28,27 +29,78 @@ pub struct Live {
     version: String,
 }
 
+/// How long `/health` gives `MariaDB` in all: a connection from the pool and the answer
+/// to a ping on it.
+///
+/// The pool's acquire timeout, also two seconds, ends when the pool hands out a
+/// connection. The ping that follows had no limit, so a server that accepted the
+/// connection and then stayed silent kept the request open until the client left.
+const HEALTH_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// A pooled connection that is closed, not handed back, unless its ping was answered.
+///
+/// The pool pings a connection before it takes it back, without a limit of its own, and
+/// keeps the connection's slot meanwhile. A ping that was given up, on the deadline or
+/// because the client left, means a server that does not answer, so that second ping
+/// would hold one of the pool's three slots: three probes took all of them, and
+/// `/metrics` reported `mariadb_up 0` for a server that was reachable again.
+///
+/// Detaching returns the slot at once and dropping the connection closes its socket. A
+/// ping leaves no statement running, so no session stays behind on the server.
+struct Probe(Option<PoolConnection<MySql>>);
+
+impl Probe {
+    async fn ping(mut self) -> Result<(), sqlx::Error> {
+        if let Some(conn) = self.0.as_mut() {
+            conn.ping().await?;
+        }
+        // Answered: the pool may have the connection back.
+        drop(self.0.take());
+        Ok(())
+    }
+}
+
+impl Drop for Probe {
+    fn drop(&mut self) {
+        if let Some(conn) = self.0.take() {
+            drop(conn.detach());
+        }
+    }
+}
+
 // Check database health
 #[instrument(skip(pool), err, fields(db.system="mysql", db.operation="ping", otel.kind="client"))]
 async fn check_database_health(pool: &MySqlPool) -> Result<(), StatusCode> {
-    // Acquire connection
-    let acquire_span = info_span!("db.acquire");
+    let check = async {
+        let conn = pool
+            .acquire()
+            .instrument(info_span!("db.acquire"))
+            .await
+            .map_err(|error| {
+                error!(%error, "Failed to acquire database connection");
+                StatusCode::SERVICE_UNAVAILABLE
+            })?;
 
-    let mut conn = pool
-        .acquire()
-        .instrument(acquire_span)
+        Probe(Some(conn))
+            .ping()
+            .instrument(info_span!("db.ping"))
+            .await
+            .map_err(|error| {
+                error!(%error, "Failed to ping database");
+                StatusCode::SERVICE_UNAVAILABLE
+            })
+    };
+
+    // Dropping `check` on the deadline drops the probe, which closes its connection.
+    tokio::time::timeout(HEALTH_TIMEOUT, check)
         .await
-        .map_err(|error| {
-            error!(%error, "Failed to acquire database connection");
-            StatusCode::SERVICE_UNAVAILABLE
-        })?;
-
-    // Ping
-    let ping_span = info_span!("db.ping");
-    conn.ping().instrument(ping_span).await.map_err(|error| {
-        error!(%error, "Failed to ping database");
-        StatusCode::SERVICE_UNAVAILABLE
-    })
+        .unwrap_or_else(|_| {
+            error!(
+                timeout = ?HEALTH_TIMEOUT,
+                "MariaDB did not answer the health check in time"
+            );
+            Err(StatusCode::SERVICE_UNAVAILABLE)
+        })
 }
 
 // Create health struct based on database status

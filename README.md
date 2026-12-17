@@ -260,7 +260,7 @@ return:
 | Situation | Status | Meaning |
 | --- | --- | --- |
 | A scrape is already in flight | `503 Service Unavailable` | `/metrics` is single-flight. Overlapping scrapes are refused rather than piled onto an already-slow server. |
-| The scrape exceeded `--scrape.timeout-ms` | `504 Gateway Timeout` | The scrape was **aborted**, so its in-flight queries were dropped and their pooled connections returned. |
+| The scrape exceeded `--scrape.timeout-ms` | `504 Gateway Timeout` | The scrape was **aborted** and its in-flight queries were dropped. Their connections return to the pool when the server ends the statements, or are closed if it stays silent (see below). |
 
 `--scrape.timeout-ms` defaults to `15000`. Set it below your Prometheus `scrape_timeout` so
 the exporter, not the scraper, decides when to give up.
@@ -289,6 +289,14 @@ server or the account. The cap applies to each statement, not to the scrape as a
 and the server enforces it at execution checkpoints. A statement still running or waiting
 on a lock past it is stopped by the server, instead of holding a thread for
 `lock_wait_timeout`'s default of a day after the exporter has given up on it.
+
+The connection of a query that was given up stays with the pool until the server has
+ended the statement, and is then used again: MariaDB runs a statement on after its client
+disconnects, and closing the connection early would open a fourth session for an account
+that allows three (`MAX_USER_CONNECTIONS 3`). A connection that still has not answered one
+second after the budget is closed, so a server that went silent cannot keep the pool's
+three connections; without that limit `/metrics` reported `mariadb_up 0` for a server that
+was reachable again.
 
 An aborted scrape is recorded as an abort, never as a success: every collector still in
 flight increments
@@ -343,9 +351,10 @@ TLS shutdown. Exceeding that pool-close limit returns an error and a nonzero exi
 | `/health` | The above, plus a connection to MariaDB and a ping. | `200`, or `503` when MariaDB cannot be reached |
 
 Both answer `GET` with a small JSON body (name, version, commit; `/health` adds
-`database`), and `HEAD` and `OPTIONS` without one. While MariaDB is down, `/health` waits
-up to two seconds for a connection before it answers `503`. `/livez` is available in
-releases after 0.12.1.
+`database`), and `HEAD` and `OPTIONS` without one. `/health` gives MariaDB two seconds in
+all, for a connection and for the answer to its ping, and answers `503` when they have
+passed; the connection of a ping that was not answered is closed. `/livez` is available
+in releases after 0.12.1.
 
 Use `/livez` for a liveness probe and `/health` for a readiness probe. A liveness probe on
 `/health` fails for as long as MariaDB is down, so the kubelet restarts the exporter's
@@ -406,9 +415,9 @@ spec:
               drop: ["ALL"]
 ```
 
-The readiness probe's `timeoutSeconds` is above the two seconds `/health` waits for a
-connection, so that an outage is answered with `503` instead of being cut off by the
-default of one second.
+The readiness probe's `timeoutSeconds` is above the two seconds `/health` gives MariaDB,
+so that an outage is answered with `503` instead of being cut off by the default of one
+second.
 
 While MariaDB is down the pod is not ready, and the exporter should still be scraped so
 that `mariadb_up 0` is recorded. Let Prometheus scrape the pod's own address: its
