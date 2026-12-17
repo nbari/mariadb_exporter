@@ -22,7 +22,12 @@ and release history through 0.12.0.
 
 ### Fixed
 
-- `/health` now sends `Content-Type: application/json` with its JSON body.
+- Startup no longer waits without limit for the server's version. A MariaDB that
+  accepted the connection and then stopped answering kept the HTTP listener, and with it
+  `/livez` and `/metrics`, from starting; the lookup is now given three seconds, and
+  every scrape reads the version again.
+- `/health` now sends `Content-Type: application/json` with its JSON body, and answers
+  `HEAD` with the length and type that `GET` returns.
 
 ## [0.12.1]
 

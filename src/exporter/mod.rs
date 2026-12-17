@@ -29,6 +29,14 @@ use ulid::Ulid;
 
 const POOL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// How long startup waits for the server's version before it starts serving.
+///
+/// The pool's acquire timeout bounds getting a connection, not the query that follows. A
+/// server that accepts the connection and then stops answering would otherwise keep the
+/// HTTP listener from starting, and `/livez` and `/metrics` with it. Every scrape reads
+/// the version again, so giving up here loses nothing.
+const STARTUP_VERSION_TIMEOUT: Duration = Duration::from_secs(3);
+
 mod handlers;
 mod shutdown;
 #[cfg(feature = "telemetry")]
@@ -54,11 +62,16 @@ pub async fn new(
 ) -> Result<()> {
     let pool = connect_pool(&dsn, config.scrape_timeout)?;
 
-    if let Err(e) = initialize_version(&pool).await {
-        warn!(
+    match tokio::time::timeout(STARTUP_VERSION_TIMEOUT, initialize_version(&pool)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => warn!(
             "Failed to initialize MariaDB version at startup: {}. Will retry during collection.",
             e
-        );
+        ),
+        Err(_) => warn!(
+            "MariaDB did not report its version within {:?} at startup. Will retry during collection.",
+            STARTUP_VERSION_TIMEOUT
+        ),
     }
 
     let _ = set_base_connect_options_from_dsn(&dsn);

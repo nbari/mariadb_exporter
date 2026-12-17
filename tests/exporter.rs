@@ -178,11 +178,33 @@ async fn test_exporter_livez_endpoint() -> Result<()> {
         "/livez must not report database state: {body}"
     );
 
-    for method in [reqwest::Method::HEAD, reqwest::Method::OPTIONS] {
-        let response = client.request(method.clone(), &url).send().await?;
-        assert_eq!(response.status(), 200, "{method} /livez");
-        assert!(response.text().await?.is_empty(), "{method} has no body");
-    }
+    // HEAD describes what GET returns, without the body.
+    let get_length = client
+        .get(&url)
+        .send()
+        .await?
+        .headers()
+        .get("content-length")
+        .cloned();
+    assert!(get_length.is_some(), "GET /livez states its length");
+    let head = client.head(&url).send().await?;
+    assert_eq!(head.status(), 200);
+    assert_eq!(head.headers().get("content-length"), get_length.as_ref());
+    assert_eq!(
+        head.headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok()),
+        Some("application/json")
+    );
+    assert!(head.text().await?.is_empty(), "HEAD has no body");
+
+    let options = client
+        .request(reqwest::Method::OPTIONS, &url)
+        .send()
+        .await?;
+    assert_eq!(options.status(), 200);
+    assert!(!options.headers().contains_key("content-type"));
+    assert!(options.text().await?.is_empty(), "OPTIONS has no body");
 
     handle.abort();
 
@@ -193,23 +215,34 @@ async fn test_exporter_livez_endpoint() -> Result<()> {
 ///
 /// Router-level (no socket): the pool points at a server that accepts the TCP connection
 /// and never completes the `MariaDB` handshake, so anything that waits for a connection
-/// hangs until the pool gives up. `/livez` answers at once and leaves the pool without a
-/// connection attempt; `/health`, which does ask the database, answers 503.
+/// hangs until the pool gives up. `/livez` answers at once and the server sees no
+/// connection attempt; `/health`, which does ask the database, makes one and answers 503.
 #[tokio::test]
 async fn livez_is_answered_without_a_database_connection() -> Result<()> {
     use axum::{body::Body, http::Request};
     use mariadb_exporter::{collectors::registry::CollectorRegistry, exporter::build_router};
     use sqlx::mysql::MySqlPoolOptions;
-    use std::time::Duration;
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::Duration,
+    };
     use tokio::net::TcpListener;
     use tower::ServiceExt as _;
 
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let stalled_addr = listener.local_addr()?;
-    let stalled_server = tokio::spawn(async move {
-        let mut held = Vec::new();
-        while let Ok((stream, _)) = listener.accept().await {
-            held.push(stream);
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let stalled_server = tokio::spawn({
+        let accepted = Arc::clone(&accepted);
+        async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                accepted.fetch_add(1, Ordering::SeqCst);
+                held.push(stream);
+            }
         }
     });
 
@@ -230,13 +263,24 @@ async fn livez_is_answered_without_a_database_connection() -> Result<()> {
 
     let live = tokio::time::timeout(Duration::from_millis(500), probe("/livez")).await??;
     assert_eq!(live.status().as_u16(), 200);
-    assert_eq!(pool.size(), 0, "/livez must not open a database connection");
+    // Time for a connection that /livez started in the background to arrive.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        accepted.load(Ordering::SeqCst),
+        0,
+        "/livez must not open a database connection"
+    );
+    assert_eq!(pool.size(), 0);
 
     let health = probe("/health").await?;
     assert_eq!(
         health.status().as_u16(),
         503,
         "/health asks the database, which does not answer"
+    );
+    assert!(
+        accepted.load(Ordering::SeqCst) > 0,
+        "the server counts connections: /health made one"
     );
 
     stalled_server.abort();

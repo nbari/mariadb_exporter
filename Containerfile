@@ -73,7 +73,8 @@ EXPOSE 9306
 # - Kubernetes: livenessProbe with httpGet on /livez (does not touch MariaDB),
 #   readinessProbe with httpGet on /health (checks MariaDB). Do not use /health for
 #   liveness: it answers 503 while the database is down and the pod would be restarted.
-# - Docker Compose: healthcheck with wget/curl from host
+# - Docker Compose: a healthcheck runs inside the image, which has no wget/curl;
+#   request /livez or /health from the host instead
 # - Prometheus: Scraping /metrics already monitors availability
 
 ENTRYPOINT ["/usr/local/bin/mariadb_exporter"]

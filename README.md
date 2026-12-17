@@ -325,17 +325,20 @@ TLS shutdown. Exceeding that pool-close limit returns an error and a nonzero exi
 
 Both answer `GET` with a small JSON body (name, version, commit; `/health` adds
 `database`), and `HEAD` and `OPTIONS` without one. While MariaDB is down, `/health` waits
-up to two seconds for a connection before it answers `503`.
+up to two seconds for a connection before it answers `503`. `/livez` is available in
+releases after 0.12.1.
 
 Use `/livez` for a liveness probe and `/health` for a readiness probe. A liveness probe on
-`/health` restarts the exporter during every database outage, and a restart cannot repair
-the database. It also loses the signal of the outage: the running exporter keeps answering
-`/metrics` with `mariadb_up 0`, a restarting one fails the scrape itself. Do not probe
-`/metrics` either; every probe would run a full scrape, and a probe that arrives during
-Prometheus's scrape is refused with `503`.
+`/health` fails for as long as MariaDB is down, so the kubelet restarts the exporter once
+an outage outlasts the probe's failure threshold (30 seconds with the defaults), and a
+restart cannot repair the database. It also loses the signal of the outage: the running
+exporter keeps answering `/metrics`, with `mariadb_up 0` while the server cannot be
+reached (see [Scrape outcomes](#scrape-outcomes)); a restarting one fails the scrape
+itself. Do not probe `/metrics` either; every probe would run a full scrape, and a probe
+that arrives during Prometheus's scrape is refused with `503`.
 
-The image is distroless and has no shell, so `exec` probes cannot be used. A minimal
-Deployment with both probes, a non-root user and a read-only root filesystem:
+The image is distroless: it has no shell and no HTTP client, so use `httpGet` probes. A
+minimal Deployment with both probes, a non-root user and a read-only root filesystem:
 
 ```yaml
 apiVersion: apps/v1
@@ -376,12 +379,17 @@ spec:
             httpGet:
               path: /health
               port: metrics
+            timeoutSeconds: 3
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
             capabilities:
               drop: ["ALL"]
 ```
+
+The readiness probe's `timeoutSeconds` is above the two seconds `/health` waits for a
+connection, so that an outage is answered with `503` instead of being cut off by the
+default of one second.
 
 While MariaDB is down the pod is not ready, and the exporter should still be scraped so
 that `mariadb_up 0` is recorded. Let Prometheus scrape the pod's own address: its
@@ -390,7 +398,13 @@ Kubernetes service discovery also lists targets that are not ready and only labe
 `role: endpoints`, `__meta_kubernetes_endpointslice_endpoint_conditions_ready` with
 `role: endpointslice`), so check that your relabeling does not drop them. A scrape sent
 to the Service's cluster IP does not reach a pod that is not ready, unless the Service
-sets `publishNotReadyAddresses`.
+sets `publishNotReadyAddresses`, which then applies to everything that uses that Service.
+
+When the exporter runs as a sidecar in the MariaDB pod, as with the Unix socket setup
+above, give it the liveness probe only. A pod is ready only when all of its containers
+are, so a readiness probe on the exporter would take the database out of its Service
+whenever the exporter cannot get a connection within two seconds, for example while slow
+collector queries hold all three of its connections.
 
 ## Project layout
 

@@ -1,10 +1,87 @@
 #![allow(clippy::unwrap_used)]
 #![allow(clippy::expect_used)]
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use mariadb_exporter::collectors::config::CollectorConfig;
 use secrecy::SecretString;
+use std::time::Duration;
+use tokio::{
+    io::{AsyncReadExt as _, AsyncWriteExt as _},
+    net::{TcpListener, TcpSocket, TcpStream},
+};
 
 mod common;
+
+/// Forwards connections to `upstream`, except that a client packet that mentions
+/// `VERSION()` is never delivered: the server completes the handshake and then, as far as
+/// the client can tell, stops answering.
+async fn relay_that_holds_version_queries(upstream: String) -> Result<u16> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    tokio::spawn(async move {
+        while let Ok((client, _)) = listener.accept().await {
+            let upstream = upstream.clone();
+            tokio::spawn(async move {
+                let Ok(server) = TcpStream::connect(&upstream).await else {
+                    return;
+                };
+                let (mut from_client, mut to_client) = client.into_split();
+                let (mut from_server, mut to_server) = server.into_split();
+                let answers = tokio::spawn(async move {
+                    let _ = tokio::io::copy(&mut from_server, &mut to_client).await;
+                });
+                // A packet is a three-byte length, a sequence number and the payload.
+                loop {
+                    let mut header = [0_u8; 4];
+                    if from_client.read_exact(&mut header).await.is_err() {
+                        break;
+                    }
+                    let [low, middle, high, _sequence] = header;
+                    let length =
+                        usize::from(low) | usize::from(middle) << 8 | usize::from(high) << 16;
+                    let mut payload = vec![0_u8; length];
+                    if from_client.read_exact(&mut payload).await.is_err() {
+                        break;
+                    }
+                    if payload.windows(9).any(|window| window == b"VERSION()") {
+                        // Keep both sockets open and say nothing more.
+                        std::future::pending::<()>().await;
+                    }
+                    if to_server.write_all(&header).await.is_err()
+                        || to_server.write_all(&payload).await.is_err()
+                    {
+                        break;
+                    }
+                }
+                answers.abort();
+            });
+        }
+    });
+    Ok(port)
+}
+
+/// The address of the test server, and the test DSN sent through `port` on this host
+/// instead, in plain text so the relay can read the packets. `None` when the test server
+/// is reached through a Unix socket.
+fn through_relay(port: u16) -> Result<Option<(String, String)>> {
+    let mut dsn = url::Url::parse(&common::get_test_dsn())?;
+    let Some(host) = dsn.host_str().map(str::to_string) else {
+        return Ok(None);
+    };
+    let upstream = format!("{host}:{}", dsn.port().unwrap_or(3306));
+    dsn.set_host(Some("127.0.0.1"))?;
+    dsn.set_port(Some(port))
+        .map_err(|()| anyhow::anyhow!("the test DSN takes no port"))?;
+    let kept: Vec<(String, String)> = dsn
+        .query_pairs()
+        .filter(|(key, _)| key != "ssl-mode" && key != "sslmode")
+        .map(|(key, value)| (key.into_owned(), value.into_owned()))
+        .collect();
+    dsn.query_pairs_mut()
+        .clear()
+        .extend_pairs(kept)
+        .append_pair("ssl-mode", "DISABLED");
+    Ok(Some((upstream, dsn.to_string())))
+}
 
 #[tokio::test]
 async fn test_exporter_starts_when_db_is_down() -> Result<()> {
@@ -73,8 +150,11 @@ async fn test_exporter_starts_when_db_is_down() -> Result<()> {
 /// `/metrics` with `mariadb_up 0`.
 #[tokio::test]
 async fn test_livez_stays_ok_when_db_is_down() -> Result<()> {
-    // Nothing listens on the port that was just released.
-    let unavailable_db_port = common::get_available_port();
+    // A bound socket that does not listen: connections are refused, and nothing else can
+    // take the port while the test runs.
+    let reserved = TcpSocket::new_v4()?;
+    reserved.bind("127.0.0.1:0".parse()?)?;
+    let unavailable_db_port = reserved.local_addr()?.port();
     let dsn = SecretString::from(format!(
         "mysql://root:root@127.0.0.1:{unavailable_db_port}/mysql"
     ));
@@ -105,6 +185,59 @@ async fn test_livez_stays_ok_when_db_is_down() -> Result<()> {
         body.lines().any(|line| line == "mariadb_up 0"),
         "the running exporter keeps reporting the outage: {body}"
     );
+
+    handle.abort();
+    drop(reserved);
+    Ok(())
+}
+
+/// A server that accepts the connection and then stops answering must not keep the
+/// exporter from serving: the version lookup at startup runs before the listener is
+/// bound, and the pool's acquire timeout does not cover a query on a connection it
+/// already handed out. Without a bound on that lookup the port never opens, and a
+/// liveness probe on `/livez` restarts the exporter although nothing is wrong with it.
+#[tokio::test]
+async fn test_exporter_serves_livez_while_the_startup_query_is_stalled() -> Result<()> {
+    let Some((upstream, _)) = through_relay(0)? else {
+        eprintln!("skipped: the test DSN uses a Unix socket, which the relay cannot forward");
+        return Ok(());
+    };
+    let relay_port = relay_that_holds_version_queries(upstream).await?;
+    let (_, dsn) = through_relay(relay_port)?.context("the DSN had a host a moment ago")?;
+
+    // The relay really forwards: a query that does not ask for the version is answered.
+    let direct = sqlx::MySqlPool::connect(&dsn).await?;
+    let one: i32 = sqlx::query_scalar("SELECT 1").fetch_one(&direct).await?;
+    assert_eq!(one, 1);
+    // And it really holds the startup query.
+    let version = tokio::time::timeout(
+        Duration::from_millis(500),
+        sqlx::query_scalar::<_, String>("SELECT VERSION()").fetch_one(&direct),
+    )
+    .await;
+    assert!(version.is_err(), "the relay must hold SELECT VERSION()");
+    drop(direct);
+
+    let port = common::get_available_port();
+    let handle = tokio::spawn({
+        let dsn = SecretString::from(dsn);
+        async move {
+            mariadb_exporter::exporter::new(
+                port,
+                None,
+                dsn,
+                CollectorConfig::new().with_enabled(&["exporter".to_string()]),
+            )
+            .await
+        }
+    });
+
+    assert!(
+        common::wait_for_server(port, 100).await,
+        "the exporter must start serving although the startup query never returns"
+    );
+    let live = reqwest::get(format!("{}/livez", common::get_test_url(port))).await?;
+    assert_eq!(live.status(), 200);
 
     handle.abort();
     Ok(())

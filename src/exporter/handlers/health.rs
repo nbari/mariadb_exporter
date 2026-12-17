@@ -65,9 +65,15 @@ fn create_health_response(db_result: Result<(), StatusCode>) -> Health {
     }
 }
 
+// GET and HEAD answer with the same JSON representation: axum drops the body of a HEAD
+// answer and keeps its Content-Length. OPTIONS has no body.
+fn has_representation(method: &Method) -> bool {
+    *method == Method::GET || *method == Method::HEAD
+}
+
 // Create response body based on method
 fn create_response_body(method: &Method, health: &Health) -> Body {
-    if *method == Method::GET {
+    if has_representation(method) {
         Json(health).into_response().into_body()
     } else {
         Body::empty()
@@ -106,9 +112,9 @@ fn app_headers(name: &str, version: &str, commit: Option<&str>) -> HeaderMap {
     }
 }
 
-// GET answers carry a JSON body; the other methods have none to describe
+// Names the type of the JSON body; an answer without one has nothing to describe
 fn describe_body(method: &Method, mut headers: HeaderMap) -> HeaderMap {
-    if *method == Method::GET {
+    if has_representation(method) {
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     }
     headers
@@ -151,7 +157,7 @@ pub async fn live(method: Method) -> impl IntoResponse {
         &method,
         app_headers(&live.name, &live.version, live.commit.as_deref()),
     );
-    let body = if method == Method::GET {
+    let body = if has_representation(&method) {
         Json(&live).into_response().into_body()
     } else {
         Body::empty()
@@ -177,6 +183,10 @@ mod tests {
                 .and_then(|value| value.to_str().ok()),
             Some("application/json")
         );
+
+        let response = live(Method::HEAD).await.into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(response.headers().contains_key(CONTENT_TYPE));
 
         // No body, so nothing to describe.
         let response = live(Method::OPTIONS).await.into_response();
