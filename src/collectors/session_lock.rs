@@ -12,22 +12,33 @@
 //! given up, because a scrape has a deadline of its own and a server that is slow to
 //! accept a new connection may still answer on the ones the pool has.
 
-use std::{future::Future, time::Duration};
-use tokio::sync::{Mutex, MutexGuard, watch};
+use std::{
+    future::Future,
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
+};
+use tokio::{
+    sync::{Mutex, MutexGuard, watch},
+    time::{Instant, sleep_until},
+};
 
 /// The lock a scrape holds while it collects.
 #[derive(Debug)]
 pub struct SessionLock {
     lock: Mutex<()>,
-    /// How many scrapes wait for the lock.
-    scrapes_waiting: watch::Sender<usize>,
+    /// The scrapes that wait for the lock and since when, the one that has waited
+    /// longest first.
+    scrapes_waiting: watch::Sender<Vec<(u64, Instant)>>,
+    /// Tells the waiting scrapes apart.
+    scrapes: AtomicU64,
 }
 
 impl Default for SessionLock {
     fn default() -> Self {
         Self {
             lock: Mutex::new(()),
-            scrapes_waiting: watch::Sender::new(0),
+            scrapes_waiting: watch::Sender::new(Vec::new()),
+            scrapes: AtomicU64::new(0),
         }
     }
 }
@@ -36,7 +47,10 @@ impl SessionLock {
     /// Waits until no connection outside the pool is open. Hold the result while the
     /// scrape collects.
     pub async fn for_a_scrape(&self) -> MutexGuard<'_, ()> {
-        let _waiting = Waiting::new(&self.scrapes_waiting);
+        let scrape = self.scrapes.fetch_add(1, Ordering::Relaxed);
+        self.scrapes_waiting
+            .send_modify(|waiting| waiting.push((scrape, Instant::now())));
+        let _waiting = Waiting(&self.scrapes_waiting, scrape);
         self.lock.lock().await
     }
 
@@ -44,7 +58,8 @@ impl SessionLock {
     /// scrape collects.
     ///
     /// Returns `None` when a scrape has waited `patience` for it: `open` is dropped
-    /// then, and with it the connection.
+    /// then, and with it the connection. Each scrape is given its own patience: one
+    /// that is aborted while it waits does not leave the time it waited to the next.
     pub async fn outside_a_scrape<F: Future>(
         &self,
         patience: Duration,
@@ -54,20 +69,20 @@ impl SessionLock {
         let a_scrape_has_waited = async {
             let mut waiting = self.scrapes_waiting.subscribe();
             loop {
-                // The sender is `self`'s, so neither wait can fail; if one did, nothing
-                // would be waiting.
-                if waiting.wait_for(|scrapes| *scrapes > 0).await.is_err() {
+                let longest = waiting
+                    .borrow_and_update()
+                    .first()
+                    .and_then(|(_, since)| since.checked_add(patience));
+                let changed = match longest {
+                    Some(until) => tokio::select! {
+                        () = sleep_until(until) => return,
+                        changed = waiting.changed() => changed,
+                    },
+                    None => waiting.changed().await,
+                };
+                // The sender is `self`'s, so it is there; without it nothing waits.
+                if changed.is_err() {
                     return std::future::pending().await;
-                }
-                // A scrape that is aborted while it waits takes its patience with it.
-                let left = async { waiting.wait_for(|scrapes| *scrapes == 0).await.is_ok() };
-                tokio::select! {
-                    () = tokio::time::sleep(patience) => return,
-                    left = left => {
-                        if !left {
-                            return std::future::pending().await;
-                        }
-                    }
                 }
             }
         };
@@ -80,19 +95,12 @@ impl SessionLock {
 
 /// Counts a scrape as waiting until it is dropped: when the scrape has the lock, and
 /// when it is aborted before that.
-struct Waiting<'a>(&'a watch::Sender<usize>);
-
-impl<'a> Waiting<'a> {
-    fn new(scrapes: &'a watch::Sender<usize>) -> Self {
-        scrapes.send_modify(|waiting| *waiting += 1);
-        Self(scrapes)
-    }
-}
+struct Waiting<'a>(&'a watch::Sender<Vec<(u64, Instant)>>, u64);
 
 impl Drop for Waiting<'_> {
     fn drop(&mut self) {
         self.0
-            .send_modify(|waiting| *waiting = waiting.saturating_sub(1));
+            .send_modify(|waiting| waiting.retain(|(scrape, _)| *scrape != self.1));
     }
 }
 
@@ -107,7 +115,7 @@ mod tests {
             atomic::{AtomicBool, Ordering},
         },
     };
-    use tokio::time::{Instant, sleep, timeout};
+    use tokio::time::{sleep, timeout};
 
     const LONG: Duration = Duration::from_secs(3600);
 
@@ -190,5 +198,41 @@ mod tests {
         let waited = timeout(Duration::from_millis(500), sessions.for_a_scrape()).await;
         assert!(waited.is_err(), "the scrape had the lock");
         assert_eq!(connection.await.unwrap(), Some(()), "it was given up");
+    }
+
+    /// Each scrape has its own patience. A scrape's deadline aborts it, and the next
+    /// one may be waiting before the aborted one is gone.
+    #[tokio::test(start_paused = true)]
+    async fn a_scrape_does_not_inherit_the_time_another_one_waited() {
+        let sessions = Arc::new(SessionLock::default());
+        let lock = Arc::clone(&sessions);
+        let began = Instant::now();
+        let connection = tokio::spawn(async move {
+            lock.outside_a_scrape(Duration::from_secs(1), pending::<()>())
+                .await
+        });
+        settle().await;
+
+        let lock = Arc::clone(&sessions);
+        let first = tokio::spawn(async move { drop(lock.for_a_scrape().await) });
+        sleep(Duration::from_millis(600)).await;
+        let lock = Arc::clone(&sessions);
+        let second = tokio::spawn(async move {
+            drop(lock.for_a_scrape().await);
+            Instant::now()
+        });
+        settle().await;
+        first.abort();
+
+        sleep(Duration::from_millis(400)).await;
+        assert!(
+            !connection.is_finished(),
+            "given up for a scrape that had waited 400 ms"
+        );
+        assert_eq!(connection.await.unwrap(), None);
+        assert_eq!(
+            second.await.unwrap().duration_since(began),
+            Duration::from_millis(1600)
+        );
     }
 }

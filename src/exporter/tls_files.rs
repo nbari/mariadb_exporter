@@ -25,7 +25,8 @@
 //!   [`refused_for_the_limit_only`]. And it is opened while no scrape runs, so that it
 //!   cannot take the session a collector is about to open; see [`SessionLock`]. A scrape
 //!   that arrives meanwhile waits for the milliseconds a handshake takes, and at most
-//!   [`SCRAPE_PATIENCE`]: then the connection is given up and the next check tries again.
+//!   a second: then the connection is given up, and tried again when that scrape has
+//!   ended; see [`SCRAPE_PATIENCE`].
 //! - The task, not the request handlers, reads the files, in a thread of its own: a
 //!   mount that stalls delays the check, and neither a scrape, a health probe nor the
 //!   shutdown of the process.
@@ -68,7 +69,18 @@ const READ_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a scrape waits for the verifying connection before that connection is given
 /// up. A scrape has a deadline of its own (`--scrape.timeout-ms`), and a server that is
 /// slow to accept a new connection may still answer on the ones the pool has.
-const SCRAPE_PATIENCE: Duration = Duration::from_secs(1);
+///
+/// One for each attempt of a check. An attempt that was given up is repeated at once,
+/// which is when the scrape it gave way to has ended: it then has the time until the
+/// next scrape, where the attempt of the next check might meet that scrape again, ten
+/// seconds later and as early in it. The last attempt is given as long as it can take,
+/// so that scrapes which follow each other closely cannot keep renewed files from being
+/// used for good; a scrape that meets that attempt waits for it.
+const SCRAPE_PATIENCE: [Duration; 3] = [
+    Duration::from_secs(1),
+    Duration::from_secs(1),
+    VERIFY_TIMEOUT.saturating_add(GOODBYE_TIMEOUT),
+];
 
 /// How long startup waits for the file system to say what the TLS parameters name.
 const PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(1);
@@ -290,8 +302,9 @@ impl Watcher {
     async fn check_tls_files(&mut self, pool: &MySqlPool) {
         let first = self.installed.is_none();
         let sessions = Arc::clone(&self.sessions);
-        let verify = |options| async move {
-            while_no_scrape_runs(&sessions, SCRAPE_PATIENCE, opens_a_connection(options)).await
+        let verify = |options: MySqlConnectOptions| async move {
+            let open = || opens_a_connection(options.clone());
+            while_no_scrape_runs(&sessions, &SCRAPE_PATIENCE, open).await
         };
         match self.renewal_step(verify).await {
             Step::Unchanged => self.problem = None,
@@ -466,22 +479,25 @@ fn read_regular_file(file: TlsFile, path: &Path) -> Result<Vec<u8>, String> {
 /// refuses it and not a collector's. A scrape that has waited `patience` ends the
 /// attempt: the files stay unverified until the next check. `/health` takes a session of
 /// the pool without this lock; it needs one, which is there unless the pool is empty.
-async fn while_no_scrape_runs<F>(
+async fn while_no_scrape_runs<F, Fut>(
     sessions: &SessionLock,
-    patience: Duration,
+    patience: &[Duration],
     verify: F,
 ) -> Result<()>
 where
-    F: Future<Output = Result<()>>,
+    F: Fn() -> Fut,
+    Fut: Future<Output = Result<()>>,
 {
-    sessions
-        .outside_a_scrape(patience, verify)
-        .await
-        .unwrap_or_else(|| {
-            Err(anyhow!(
-                "connecting was given up after a scrape had waited {patience:?} for it"
-            ))
-        })
+    for patience in patience {
+        // After an attempt that was given up, this waits for the scrape that ended it.
+        if let Some(result) = sessions.outside_a_scrape(*patience, verify()).await {
+            return result;
+        }
+    }
+    Err(anyhow!(
+        "connecting was given up {} times, each time for a scrape that had waited for it",
+        patience.len()
+    ))
 }
 
 /// Opens one connection that uses TLS and closes it again.
@@ -931,11 +947,11 @@ mod tests {
 
         let (lock, counting) = (Arc::clone(&sessions), Arc::clone(&opened));
         let mut verifying = tokio::spawn(async move {
-            let verify = async move {
+            let verify = || async {
                 counting.fetch_add(1, Ordering::Relaxed);
                 Ok(())
             };
-            while_no_scrape_runs(&lock, SCRAPE_PATIENCE, verify).await
+            while_no_scrape_runs(&lock, &SCRAPE_PATIENCE, verify).await
         });
         assert!(
             timeout(Duration::from_millis(200), &mut verifying)
@@ -962,9 +978,9 @@ mod tests {
         let sessions = Arc::clone(&watcher.sessions);
 
         let lock = Arc::clone(&sessions);
-        let patience = Duration::from_millis(100);
         let never = move |_| async move {
-            while_no_scrape_runs(&lock, patience, std::future::pending()).await
+            let patience = [Duration::from_millis(100)];
+            while_no_scrape_runs(&lock, &patience, std::future::pending).await
         };
         let slow = tokio::spawn(async move {
             let outcome = watcher.renewal_step(never).await;
@@ -978,8 +994,8 @@ mod tests {
         };
         assert_eq!(
             reason,
-            "they could not be verified: connecting was given up after a scrape had waited \
-             100ms for it"
+            "they could not be verified: connecting was given up 1 times, each time for a \
+             scrape that had waited for it"
         );
         assert!(watcher.installed.is_none());
         drop(scrape);
@@ -989,6 +1005,91 @@ mod tests {
             step(&mut watcher, true, &verified).await,
             Step::Renewed(_)
         ));
+        Ok(())
+    }
+
+    /// Scrapes at the pace of `scrapes`, each 500 ms after `began` and its multiples, each
+    /// holding the sessions for `length`. Returns how long each waited for them.
+    fn scraping(
+        sessions: &Arc<SessionLock>,
+        every: Duration,
+        length: Duration,
+    ) -> tokio::task::JoinHandle<Vec<Duration>> {
+        let sessions = Arc::clone(sessions);
+        tokio::spawn(async move {
+            let mut waited = Vec::new();
+            let mut next = tokio::time::Instant::now() + Duration::from_millis(500);
+            for _ in 0..6 {
+                tokio::time::sleep_until(next).await;
+                let asked = tokio::time::Instant::now();
+                let scrape = sessions.for_a_scrape().await;
+                waited.push(asked.elapsed());
+                tokio::time::sleep(length).await;
+                drop(scrape);
+                next = (next + every).max(tokio::time::Instant::now());
+            }
+            waited
+        })
+    }
+
+    /// A check every ten seconds and a scrape every ten seconds meet at the same point
+    /// each time. A server that needs three seconds for a handshake must not lose every
+    /// attempt to the scrape that comes half a second into it: renewed files would never
+    /// be used, and the old certificate expires.
+    #[tokio::test(start_paused = true)]
+    async fn a_scrape_at_the_pace_of_the_checks_does_not_keep_the_files_from_being_tried()
+    -> Result<()> {
+        let sessions = Arc::new(SessionLock::default());
+        let scrapes = scraping(&sessions, CHECK_INTERVAL, Duration::from_millis(200));
+
+        let began = tokio::time::Instant::now();
+        let attempts = AtomicUsize::new(0);
+        let handshake = || async {
+            attempts.fetch_add(1, Ordering::Relaxed);
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            Ok(())
+        };
+        while_no_scrape_runs(&sessions, &SCRAPE_PATIENCE, handshake).await?;
+
+        // Given up at 1.5 s for the scrape that came at 0.5 s, begun again when that
+        // scrape ended at 1.7 s, and done three seconds later, long before the next.
+        assert_eq!(attempts.load(Ordering::Relaxed), 2);
+        assert_eq!(began.elapsed(), Duration::from_millis(4700));
+        let waited = scrapes.await?;
+        assert_eq!(waited.first(), Some(&Duration::from_secs(1)));
+        assert!(waited.iter().skip(1).all(Duration::is_zero), "{waited:?}");
+        Ok(())
+    }
+
+    /// Scrapes that leave no room between them: the last attempt is not given up, and
+    /// the scrape that meets it waits. No scrape waits longer than that attempt takes.
+    #[tokio::test(start_paused = true)]
+    async fn scrapes_without_a_pause_do_not_keep_the_files_from_being_tried() -> Result<()> {
+        let sessions = Arc::new(SessionLock::default());
+        let scrapes = scraping(&sessions, Duration::ZERO, Duration::from_secs(2));
+
+        let attempts = AtomicUsize::new(0);
+        let handshake = || async {
+            attempts.fetch_add(1, Ordering::Relaxed);
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            Ok(())
+        };
+        while_no_scrape_runs(&sessions, &SCRAPE_PATIENCE, handshake).await?;
+
+        assert_eq!(attempts.load(Ordering::Relaxed), SCRAPE_PATIENCE.len());
+        let waited = scrapes.await?;
+        assert_eq!(
+            waited.get(..3),
+            Some(
+                [
+                    Duration::from_secs(1),
+                    Duration::from_secs(1),
+                    Duration::from_secs(3)
+                ]
+                .as_slice()
+            ),
+            "{waited:?}"
+        );
         Ok(())
     }
 

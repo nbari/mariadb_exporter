@@ -124,7 +124,10 @@ connections use them; sessions that are open are left alone.
 - The connection that tries the new files is one more than the three of the pool. It is
   opened while no scrape runs, so it does not take a session from a collector. A scrape
   that arrives meanwhile waits for it, normally for the milliseconds of a handshake;
-  after one second the connection is given up and the next check tries again.
+  after one second the connection is given up, and tried again when that scrape has
+  ended. Only the third attempt in a row is not given up, so that scrapes which follow
+  each other without a pause cannot keep renewed files from being used; the scrape that
+  meets it may wait up to six seconds.
 - An account at its `MAX_USER_CONNECTIONS` is refused that connection (error 1226 or
   1203). MariaDB sends that refusal after the TLS handshake and the authentication, so
   it says about the files what an opened connection would say, and counts as success.
