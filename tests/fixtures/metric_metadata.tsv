@@ -86,6 +86,7 @@ mariadb_global_variables_performance_schema	gauge	Performance schema enabled (1/
 mariadb_info_schema_query_response_time_seconds_bucket	counter	Cumulative counters for query response time histogram buckets
 mariadb_info_schema_query_response_time_seconds_count	counter	Total count of queries tracked
 mariadb_info_schema_query_response_time_seconds_sum	counter	Total sum of query response times in seconds
+mariadb_info_schema_table_data_free_bytes	gauge	Allocated but unused bytes (DATA_FREE). Coarse: InnoDB counts free extents of the tablespace, not free space inside pages
 mariadb_info_schema_table_rows	gauge	Approximate row count per table
 mariadb_info_schema_table_size_bytes	gauge	Approximate table size (data+index) in bytes
 mariadb_info_schema_userstats_bytes_received_total	gauge	Bytes received per user

@@ -19,6 +19,11 @@ and release history through 0.12.0.
   `/health` still checks the database and is the readiness endpoint; a Kubernetes
   liveness probe on it restarted the exporter during every database outage. The README
   has a Deployment example with both probes.
+- The `schema` collector publishes `mariadb_info_schema_table_data_free_bytes`, the
+  `DATA_FREE` of the same 20 tables it reports a size for, and the dashboard shows it
+  next to the table size. It is a coarse signal: InnoDB counts free extents of the
+  tablespace, not free space inside pages. A table for which the server reports `NULL`
+  gets no series.
 
 ### Fixed
 

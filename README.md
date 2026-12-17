@@ -126,7 +126,7 @@ Collectors are toggled with `--collector.<name>` or `--no-collector.<name>`.
 * `--collector.tls` – Whether the server accepts TLS (`@@have_ssl`), plus the TLS version, cipher and certificate dates seen on the exporter's own connection.
 * `--collector.query_response_time` – Histogram from the `query_response_time` plugin: `le` buckets 0.1, 1.0 and 10.0 where the plugin has a boundary there (all three with the default `query_response_time_range_base = 10`), plus `+Inf`, `_count` and `_sum` (omitted while queries slower than the plugin's top bound report no time). The plugin counts a query that takes exactly a bound, to the microsecond, in the next bucket, so these buckets hold the queries faster than their bound. Skipped while `query_response_time_stats` is off globally; since MariaDB 11.5 a session can override it with `query_response_time_session_stats`, and counts from such sessions are then not published.
 * `--collector.statements` – Statement digest summaries/top latency from `performance_schema`.
-* `--collector.schema` – Table size/row estimates (largest 20 non-system tables).
+* `--collector.schema` – Table size, row estimates and allocated-but-unused space (`DATA_FREE`) for the largest 20 non-system tables.
 * `--collector.replication` – Replica role/lag/thread status, relay log size/pos, binlog file count, and per-channel replication metrics for multi-source replicas.
 * `--collector.locks` – Metadata/table lock waits from `performance_schema`.
 * `--collector.metadata` – `metadata_lock_info` table counts.
@@ -194,6 +194,12 @@ mariadb_exporter \
 - `query_response_time` – Requires `query_response_time` plugin enabled
 - `statements` – Requires `performance_schema` enabled
 - `schema` – Queries `information_schema` (can be slow on large databases)
+  - `mariadb_info_schema_table_data_free_bytes` is `DATA_FREE`, a coarse signal. InnoDB
+    reports free extents of the tablespace, not free space inside pages: a small table
+    stays at 0 after deletes, a growing one shows a few MiB of preallocated extents, and
+    with `innodb_file_per_table=OFF` the figure describes the shared tablespace. The 20
+    tables are chosen by data + index size, so a large table that was emptied can leave
+    the list while its file is still big.
 - `locks`, `metadata` – Require `performance_schema` enabled
 - `userstat` – Requires `@@userstat=1` and `USER_STATISTICS` enabled
 - `system` – Reads the OS, not the database. Only enable it when the exporter runs on the same host as `MariaDB`; on managed services (RDS, SkySQL, …) it would describe the exporter's host instead

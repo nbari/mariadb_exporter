@@ -72,6 +72,11 @@ async fn successful_snapshot_clears_labels_that_disappeared() -> Result<()> {
         .table_rows()
         .with_label_values(&[GHOST_SCHEMA, "gone"])
         .set(7);
+    collector
+        .tables()
+        .table_data_free_bytes()
+        .with_label_values(&[GHOST_SCHEMA, "gone"])
+        .set(1024);
     assert_eq!(
         samples_for_schema(
             &registry,
@@ -95,6 +100,15 @@ async fn successful_snapshot_clears_labels_that_disappeared() -> Result<()> {
     );
     assert_eq!(
         samples_for_schema(&registry, "mariadb_info_schema_table_rows", GHOST_SCHEMA),
+        0,
+        "a fresh snapshot must not keep entities that are no longer in it"
+    );
+    assert_eq!(
+        samples_for_schema(
+            &registry,
+            "mariadb_info_schema_table_data_free_bytes",
+            GHOST_SCHEMA
+        ),
         0,
         "a fresh snapshot must not keep entities that are no longer in it"
     );
