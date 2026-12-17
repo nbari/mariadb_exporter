@@ -34,7 +34,7 @@ const FILLERS: usize = 22;
 /// Not among them, although nothing reads them either: `orders.uq_ref` (unique),
 /// `docs.ft_body` (full-text), the primary keys, and `Mixed.by_k`, which the workload does
 /// read and which differs from the unused `mixed.by_k` only in the case of its table.
-const UNUSED: [(&str, &str); 11] = [
+const UNUSED: [(&str, &str); 13] = [
     ("orders", "never_read"),
     ("mixed", "by_k"),
     ("parted", "by_v"),
@@ -45,6 +45,9 @@ const UNUSED: [(&str, &str); 11] = [
     ("bare", "by_k"),
     ("bare#P#x", "by_k"),
     ("sub", "by_a"),
+    // A table, and another one called what the first one's partition is recorded as.
+    ("part", "by_k"),
+    ("part#P#p0", "by_k"),
     ("my", "by_j"),
     // Backs a foreign key and nothing else. Documented: the checks of the constraint are
     // not counted as reads, by either source.
@@ -106,11 +109,17 @@ async fn create_fixture(pool: &MySqlPool) -> Result<()> {
              ENGINE=InnoDB PARTITION BY RANGE (d) SUBPARTITION BY HASH (id) SUBPARTITIONS 2
              (PARTITION Old VALUES LESS THAN (10),
               PARTITION `New#P#er` VALUES LESS THAN MAXVALUE);
-         INSERT INTO sub VALUES (1, 1, 1), (2, 20, 2);"
+         INSERT INTO sub VALUES (1, 1, 1), (2, 20, 2);
+         CREATE TABLE part (id INT PRIMARY KEY, k INT, KEY by_k (k))
+             ENGINE=InnoDB PARTITION BY HASH (id) PARTITIONS 2;
+         INSERT INTO part SELECT seq, seq FROM seq_1_to_4000;
+         CREATE TABLE `part#P#p0` (id INT PRIMARY KEY, k INT, KEY by_k (k))
+             ENGINE=InnoDB STATS_PERSISTENT=0;
+         INSERT INTO `part#P#p0` VALUES (1, 1);"
     );
     let mut sized = String::from(
         "ANALYZE TABLE orders, Mixed, mixed, parted, docs, parent, child, tag, `tag#P#x`, \
-         `par#P#ted`, bare, `bare#P#x`, sub",
+         `par#P#ted`, bare, `bare#P#x`, sub, part, `part#P#p0`",
     );
     for filler in 1..=FILLERS {
         write!(
@@ -304,6 +313,9 @@ async fn check_sizes(
     );
     let bare_x = recorded("bare#P#x", "by_k").await?;
     anyhow::ensure!(bare_x > page, "`bare#P#x`.by_k is {bare_x} bytes");
+    // The only row under that name is the one of the partition `p0` of `part`.
+    let part = recorded("part#P#p0", "by_k").await? + recorded("part#P#p1", "by_k").await?;
+    anyhow::ensure!(part > 2.0 * page, "part.by_k is {part} bytes");
 
     for (table, index, bytes, why) in [
         ("orders", "never_read", never_read, "the largest"),
@@ -323,6 +335,7 @@ async fn check_sizes(
             "two partitions of a table with #P# in its name",
         ),
         ("bare#P#x", "by_k", bare_x, "its own"),
+        ("part", "by_k", part, "the sum of its two partitions"),
         (
             "sub",
             "by_a",
@@ -362,6 +375,11 @@ async fn check_sizes(
             "bare",
             "by_k",
             "its table has no size on record, and `bare#P#x` is another table",
+        ),
+        (
+            "part#P#p0",
+            "by_k",
+            "the size on record under that name is that of a partition of `part`",
         ),
         ("filler_22", "by_k", "20 larger or earlier ones come first"),
     ] {

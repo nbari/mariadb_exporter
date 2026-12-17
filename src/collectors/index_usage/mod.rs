@@ -38,17 +38,17 @@ impl Source {
 
     /// The reads the source has counted, as one branch of the collector's `UNION ALL`:
     /// schema, table and index name as bytes, four columns that only an index's own row
-    /// fills, the rows read, and no size.
+    /// fills, the rows read, no size and no mark of a partition.
     const fn reads(self) -> &'static str {
         match self {
             Self::Userstat => {
                 "SELECT CAST(TABLE_SCHEMA AS BINARY), CAST(TABLE_NAME AS BINARY),
-                        CAST(INDEX_NAME AS BINARY), NULL, NULL, NULL, NULL, ROWS_READ, NULL
+                        CAST(INDEX_NAME AS BINARY), NULL, NULL, NULL, NULL, ROWS_READ, NULL, NULL
                  FROM information_schema.INDEX_STATISTICS"
             }
             Self::PerformanceSchema => {
                 "SELECT CAST(OBJECT_SCHEMA AS BINARY), CAST(OBJECT_NAME AS BINARY),
-                        CAST(INDEX_NAME AS BINARY), NULL, NULL, NULL, NULL, COUNT_READ, NULL
+                        CAST(INDEX_NAME AS BINARY), NULL, NULL, NULL, NULL, COUNT_READ, NULL, NULL
                  FROM performance_schema.table_io_waits_summary_by_index_usage
                  WHERE OBJECT_TYPE = 'TABLE' AND INDEX_NAME IS NOT NULL"
             }
@@ -317,6 +317,12 @@ impl IndexUsageCollector {
         // statistics by their exact names (a lookup by primary key for each), and every
         // other row counts for the table it names.
         //
+        // A table may even be called what a partition of another table is recorded as,
+        // and the statistics then have one row for the two. Each row of a partition is
+        // therefore brought in twice: with its size for the partitioned table, and as a
+        // mark under its own name, where it makes the size of an index of such a table
+        // unknown instead of another table's.
+        //
         // They are stacked and grouped, not joined. Joined, the server compared every
         // index with every row of the reads: 8.5 s for 8000 indexes with `userstat`, 4.9 s
         // with the Performance Schema, against 0.24 s this way, for the same rows
@@ -349,14 +355,14 @@ impl IndexUsageCollector {
                         MAX(u.index_name) AS index_name,
                         COALESCE(SUM(u.rows_read), 0) AS rows_read,
                         (MAX(u.droppable) = 1 AND COALESCE(SUM(u.rows_read), 0) = 0) AS unused,
-                        SUM(u.size_bytes) AS size_bytes
+                        IF(MAX(u.of_partition) IS NULL, SUM(u.size_bytes), NULL) AS size_bytes
                  FROM (
                    SELECT CAST(s.TABLE_SCHEMA AS BINARY) AS s, CAST(s.TABLE_NAME AS BINARY) AS t,
                           CAST(s.INDEX_NAME AS BINARY) AS i,
                           s.TABLE_SCHEMA AS table_schema, s.TABLE_NAME AS table_name,
                           s.INDEX_NAME AS index_name,
                           (s.NON_UNIQUE = 1 AND s.INDEX_TYPE IN ('BTREE', 'HASH')) AS droppable,
-                          NULL AS rows_read, NULL AS size_bytes
+                          NULL AS rows_read, NULL AS size_bytes, NULL AS of_partition
                    FROM information_schema.STATISTICS s
                    WHERE s.SEQ_IN_INDEX = 1
                      AND s.TABLE_SCHEMA NOT IN ({system_schemas}){user_excluded}
@@ -365,19 +371,22 @@ impl IndexUsageCollector {
                    UNION ALL
                    SELECT CAST(database_name AS BINARY), CAST(table_name AS BINARY),
                           CAST(index_name AS BINARY), NULL, NULL, NULL, NULL, NULL,
-                          stat_value * @@innodb_page_size
+                          stat_value * @@innodb_page_size, NULL
                    FROM mysql.innodb_index_stats
                    WHERE stat_name = 'size'
                    UNION ALL
-                   SELECT CAST(p.TABLE_SCHEMA AS BINARY), CAST(p.TABLE_NAME AS BINARY),
+                   SELECT CAST(p.TABLE_SCHEMA AS BINARY),
+                          CAST(IF(w.as_mark, st.table_name, p.TABLE_NAME) AS BINARY),
                           CAST(st.index_name AS BINARY), NULL, NULL, NULL, NULL, NULL,
-                          st.stat_value * @@innodb_page_size
+                          IF(w.as_mark, NULL, st.stat_value * @@innodb_page_size),
+                          IF(w.as_mark, 1, NULL)
                    FROM information_schema.PARTITIONS p
                    JOIN mysql.innodb_index_stats st
                      ON st.database_name = p.TABLE_SCHEMA
                     AND st.table_name = CONCAT(p.TABLE_NAME, '#P#', p.PARTITION_NAME,
                           COALESCE(CONCAT('#SP#', p.SUBPARTITION_NAME), ''))
                     AND st.stat_name = 'size'
+                   JOIN (SELECT 0 AS as_mark UNION ALL SELECT 1) w
                    WHERE p.PARTITION_NAME IS NOT NULL
                  ) u
                  GROUP BY u.s, u.t, u.i
