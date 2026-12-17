@@ -45,11 +45,6 @@ static OWN_SESSIONS: Mutex<OwnSessions> = Mutex::new(OwnSessions {
     thread_ids: VecDeque::new(),
 });
 
-/// Two readings of one server's start differ by no more than this many seconds. The
-/// server derives its uptime from its start and the time of the statement, so they are
-/// equal on the versions measured; the allowance is for a version that rounds.
-const SAME_SERVER_RUN: i64 = 2;
-
 /// How many of the exporter's own thread ids are remembered.
 ///
 /// The pool holds three sessions. A session it gave up can run on for the scrape budget,
@@ -344,6 +339,12 @@ pub fn is_database_excluded(datname: &str) -> bool {
 /// empties the list first. Within one run an id is not given out twice, so the id of a
 /// session that has ended names nobody.
 ///
+/// The start is compared exactly. The server computes its uptime as the time of the
+/// statement minus its start, in whole seconds (10.11, 11.4 and 11.8 alike), so the two
+/// readings of one run are the same number whatever the clock did in between. Should a
+/// version round differently, the list would be emptied too often, and the exporter's
+/// idle sessions would be counted: an error that shows, unlike a client that is missing.
+///
 /// The list is one per process, as the exporter's pool is. Pools on different servers in
 /// one process empty each other's ids, and their sessions are then counted.
 pub fn note_own_session(thread_id: u64, server_started: i64) {
@@ -352,10 +353,10 @@ pub fn note_own_session(thread_id: u64, server_started: i64) {
 }
 
 fn remember_session(sessions: &mut OwnSessions, thread_id: u64, server_started: i64) {
-    let same_run = sessions
+    if sessions
         .server_started
-        .is_none_or(|known| known.abs_diff(server_started) <= SAME_SERVER_RUN.unsigned_abs());
-    if !same_run {
+        .is_some_and(|known| known != server_started)
+    {
         sessions.thread_ids.clear();
     }
     sessions.server_started = Some(server_started);
@@ -546,9 +547,7 @@ mod tests {
         for thread_id in [5, 6, 6, 7] {
             remember_session(&mut sessions, thread_id, 1_797_542_054);
         }
-        // The same start, read a second apart by a version that rounds.
-        remember_session(&mut sessions, 8, 1_797_542_055);
-        assert_eq!(sessions.thread_ids, [5, 6, 7, 8]);
+        assert_eq!(sessions.thread_ids, [5, 6, 7]);
     }
 
     /// Measured on 11.4: thread ids 5 to 10 before a restart, 4, 5 and 6 after it. The
@@ -559,7 +558,8 @@ mod tests {
         for thread_id in [5, 6, 7] {
             remember_session(&mut sessions, thread_id, 1_797_542_000);
         }
-        remember_session(&mut sessions, 41, 1_797_542_054);
+        // A second later is another run: the start of one run is always the same number.
+        remember_session(&mut sessions, 41, 1_797_542_001);
         assert_eq!(sessions.thread_ids, [41]);
 
         // Also when the clock of the server went back between the two runs.

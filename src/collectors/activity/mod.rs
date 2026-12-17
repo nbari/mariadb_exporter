@@ -36,14 +36,14 @@ const SYSTEM_USERS: [&str; 2] = ["system user", "event_scheduler"];
 /// binary log for as long as it is connected (`Binlog Dump`) or is registering
 /// (`Register Slave`), and a connection that has not logged in yet (`Connect`, measured: a
 /// TCP connection that never answers the handshake shows as `Connect` with a growing
-/// time).
-const STATEMENT_COMMANDS: [&str; 15] = [
+/// time). `Long Data` is not a statement either: it hands over a parameter of a prepared
+/// statement that has yet to be executed.
+const STATEMENT_COMMANDS: [&str; 14] = [
     "Query",
     "Execute",
     "Bulk_execute",
     "Prepare",
     "Fetch",
-    "Long Data",
     "Field List",
     "Init DB",
     "Create DB",
@@ -615,6 +615,7 @@ mod tests {
             session("unauthenticated user", "Connect", "Reading from net", 1, 9.0),
             session("repl", "Register Slave", "", 1, 40.0),
             session("app", "Quit", "", 1, 30.0),
+            session("app", "Long Data", "", 1, 20.0),
             session("app", "A command of a later version", "", 1, 500.0),
             session("app", "Execute", "Updating", 1, 2.5),
             session("app", "Fetch", "", 1, 0.5),
@@ -622,7 +623,7 @@ mod tests {
 
         // Sessions all the same.
         assert_eq!(sessions_in(&collector, "Connect", "other"), 1);
-        assert_eq!(collector.sessions_by_user.with_label_values(&["app"]).get(), 4);
+        assert_eq!(collector.sessions_by_user.with_label_values(&["app"]).get(), 5);
         let longest = collector.longest_statement.with_label_values(&NO_LABELS).get();
         assert!((longest - 2.5).abs() < f64::EPSILON, "{longest}");
     }
