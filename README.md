@@ -57,10 +57,16 @@ Create the exporter user with minimal privileges:
 CREATE USER 'exporter'@'localhost' IDENTIFIED BY '' WITH MAX_USER_CONNECTIONS 3;
 
 -- Grant minimal required permissions for all collectors
-GRANT SELECT, PROCESS, REPLICATION CLIENT ON *.* TO 'exporter'@'localhost';
+GRANT SELECT, PROCESS, REPLICATION CLIENT, REPLICA MONITOR ON *.* TO 'exporter'@'localhost';
 
 FLUSH PRIVILEGES;
 ```
+
+`REPLICA MONITOR` is what `SHOW REPLICA STATUS` asks for since MariaDB 10.5.9; without it
+the replication collector publishes nothing, and replica lag with it. An exporter user
+created from an earlier version of these instructions lacks it: add it with
+`GRANT REPLICA MONITOR ON *.* TO 'exporter'@'localhost'`. `REPLICATION CLIENT`, which the
+server lists as `BINLOG MONITOR`, covers the binary log statements.
 
 Run the exporter:
 
@@ -87,7 +93,7 @@ Create user for network access:
 
 ```sql
 CREATE USER 'exporter'@'%' IDENTIFIED BY 'strong_password_here' WITH MAX_USER_CONNECTIONS 3;
-GRANT SELECT, PROCESS, REPLICATION CLIENT ON *.* TO 'exporter'@'%';
+GRANT SELECT, PROCESS, REPLICATION CLIENT, REPLICA MONITOR ON *.* TO 'exporter'@'%';
 FLUSH PRIVILEGES;
 ```
 
@@ -179,6 +185,7 @@ mariadb_exporter \
 
 **Note:** Some collectors require additional privileges or database configuration:
 - `innodb` – Requires `PROCESS` privilege (included in recommended setup)
+- `replication` – Requires `REPLICA MONITOR` for the replica status and `BINLOG MONITOR` (`REPLICATION CLIENT`) for the binary logs (both included in recommended setup)
 - `tls` – The version, cipher and certificate expiry come from the exporter's own connection, so they need a DSN that uses TLS (`ssl-mode=REQUIRED`); over a plaintext or Unix-socket DSN only `mariadb_ssl_server_configured` is published
 - `query_response_time` – Requires `query_response_time` plugin enabled
 - `statements` – Requires `performance_schema` enabled

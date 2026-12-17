@@ -22,6 +22,11 @@ and release history through 0.12.0.
 
 ### Fixed
 
+- The documented exporter user can read the replica status again. The README, the setup
+  script and the dev container granted `SELECT, PROCESS, REPLICATION CLIENT`; since
+  MariaDB 10.5.9 `SHOW REPLICA STATUS` asks for `REPLICA MONITOR`, so the replication
+  collector published nothing for such a user. The instructions now grant it; add it to
+  an existing user with `GRANT REPLICA MONITOR ON *.* TO 'exporter'@'localhost'`.
 - Startup no longer waits without limit for the server's version. A MariaDB that
   accepted the connection and then stopped answering kept the HTTP listener, and with it
   `/livez` and `/metrics`, from starting; the lookup is now given three seconds on a

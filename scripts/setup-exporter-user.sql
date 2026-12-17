@@ -12,8 +12,12 @@ CREATE USER IF NOT EXISTS 'exporter'@'localhost' IDENTIFIED BY '' WITH MAX_USER_
 -- Grant minimal required permissions
 -- SELECT: Read table data and system tables
 -- PROCESS: View server processes (SHOW PROCESSLIST)
--- REPLICATION CLIENT: View replication status (SHOW SLAVE STATUS)
-GRANT SELECT, PROCESS, REPLICATION CLIENT ON *.* TO 'exporter'@'localhost';
+-- REPLICATION CLIENT: View the binary logs (SHOW BINARY LOGS); the server lists it as
+--   BINLOG MONITOR
+-- REPLICA MONITOR: View replication status (SHOW REPLICA STATUS, SHOW ALL SLAVES STATUS);
+--   needed since MariaDB 10.5.9, and without it the replication collector publishes
+--   nothing
+GRANT SELECT, PROCESS, REPLICATION CLIENT, REPLICA MONITOR ON *.* TO 'exporter'@'localhost';
 
 -- Apply changes
 FLUSH PRIVILEGES;

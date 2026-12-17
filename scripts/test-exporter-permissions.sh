@@ -74,6 +74,14 @@ else
     ((FAILED++))
 fi
 
+# REPLICA MONITOR privilege (for replication collector). An empty result is fine: the
+# server is not a replica. Access denied means the privilege is missing.
+if test_query "REPLICA MONITOR privilege" "SHOW REPLICA STATUS" ""; then
+    ((PASSED++))
+else
+    ((FAILED++))
+fi
+
 # Test 5: Access to information_schema (for schema collector)
 if test_query "information_schema access" "SELECT COUNT(*) FROM information_schema.tables" ""; then
     ((PASSED++))

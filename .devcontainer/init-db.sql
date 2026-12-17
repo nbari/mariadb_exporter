@@ -6,7 +6,7 @@
 
 -- Least-privilege exporter user, reachable from any host on the compose network.
 CREATE USER IF NOT EXISTS 'exporter'@'%' IDENTIFIED BY '' WITH MAX_USER_CONNECTIONS 3;
-GRANT SELECT, PROCESS, REPLICATION CLIENT ON *.* TO 'exporter'@'%';
+GRANT SELECT, PROCESS, REPLICATION CLIENT, REPLICA MONITOR ON *.* TO 'exporter'@'%';
 FLUSH PRIVILEGES;
 
 -- Minimal seed data so the schema collector has tables to report on.
