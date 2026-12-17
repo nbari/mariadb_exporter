@@ -50,6 +50,7 @@ mod handlers;
 mod shutdown;
 #[cfg(feature = "telemetry")]
 mod telemetry;
+mod tls_files;
 
 pub mod built_info {
     #![allow(clippy::doc_markdown)]
@@ -69,6 +70,9 @@ pub async fn new(
     dsn: SecretString,
     config: CollectorConfig,
 ) -> Result<()> {
+    // Before the first connection: SQLx reads what the TLS parameters name then.
+    tls_files::preflight(&dsn).await?;
+
     let pool = connect_pool(&dsn, config.scrape_timeout)?;
 
     match tokio::time::timeout(STARTUP_VERSION_TIMEOUT, initialize_version(&pool)).await {
@@ -84,6 +88,10 @@ pub async fn new(
     }
 
     let _ = set_base_connect_options_from_dsn(&dsn);
+
+    // After the base options are set: the task replaces them, and the pool's, when the
+    // TLS files are renewed. It stops when this function returns.
+    let _tls_files = tls_files::watch(&dsn, pool.clone());
 
     let mut collectors: Vec<String> = config.enabled_collectors.iter().cloned().collect();
     collectors.sort();

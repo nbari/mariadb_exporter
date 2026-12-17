@@ -215,6 +215,15 @@ impl MariaDb {
         ))
     }
 
+    /// Runs a shell script inside the container and returns what it printed.
+    pub fn exec(&self, script: &str) -> Result<String> {
+        let out =
+            self.resource
+                .runtime
+                .output(&["exec", &self.resource.name, "sh", "-ec", script])?;
+        Ok(String::from_utf8(out.stdout)?)
+    }
+
     pub fn dsn(&self, db: &str) -> String {
         format!("mysql://root:root@{}:{}/{db}", self.host, self.port)
     }

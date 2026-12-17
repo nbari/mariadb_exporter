@@ -54,6 +54,18 @@ const OS_IMPORT_ROOTS: [&str; 6] = [
 /// `Iterator::collect()` look like a call into an OS read.
 const TRAIT_ENTRY_POINTS: [&str; 3] = ["collect", "collect_once", "collect_all"];
 
+/// The server's entry point, excluded from the blocking call-graph like the trait entry
+/// points, and for the same reason: its name. `(file, function)`.
+///
+/// `exporter::new` binds the listener and starts the background tasks, among them the
+/// one that reads renewed TLS files in a thread of its own (`exporter/tls_files.rs`). It
+/// runs once, for the life of the process, and is not a helper a `collect_once` could
+/// call. Marked blocking it would make every `String::new()` in a collector read as a
+/// call into an OS read. Only this one definition is excluded: it is named by its file,
+/// so any other `new` that reads the OS, or leads to a read, is traced as before, and so
+/// is every function `exporter::new` calls.
+const SERVER_ENTRY_POINTS: [(&str, &str); 1] = [("src/exporter/mod.rs", "new")];
+
 /// `nbari/pg_exporter#35`: several collectors read the operating system with blocking,
 /// synchronous APIs — `std::fs` on `/proc`, `sysctlbyname`, `sysinfo` refreshes. Running
 /// any of that inline in `collect_once` occupies a Tokio worker for the whole read, which
@@ -966,18 +978,25 @@ fn blocking_functions(
     root: &Path,
     markers: &[String],
 ) -> Vec<(String, String)> {
-    let mut spans: Vec<(String, String, Vec<String>)> = Vec::new();
+    // Name, module, lines, and whether it is an entry point, which is never classified.
+    let mut spans: Vec<(String, String, Vec<String>, bool)> = Vec::new();
 
     for (path, production) in sources {
         let module = module_label(path, root);
+        let file = path.strip_prefix(root).unwrap_or(path);
         let first_of_file = spans.len();
 
         for line in production.lines().map(str::trim) {
             if let Some(name) = function_name(line) {
-                spans.push((name, module.clone(), Vec::new()));
+                let entry_point = TRAIT_ENTRY_POINTS.contains(&name.as_str())
+                    || SERVER_ENTRY_POINTS
+                        .iter()
+                        .any(|(entry_file, entry)| file == Path::new(entry_file) && name == *entry);
+                spans.push((name, module.clone(), Vec::new(), entry_point));
             }
             // Lines above the file's first `fn` belong to no function.
-            if let Some((_, _, lines)) = spans.get_mut(first_of_file..).and_then(<[_]>::last_mut) {
+            if let Some((_, _, lines, _)) = spans.get_mut(first_of_file..).and_then(<[_]>::last_mut)
+            {
                 lines.push(line.to_string());
             }
         }
@@ -987,8 +1006,8 @@ fn blocking_functions(
     let known =
         |blocking: &[(String, String)], name: &str| blocking.iter().any(|(known, _)| known == name);
 
-    for (name, module, lines) in &spans {
-        if TRAIT_ENTRY_POINTS.contains(&name.as_str()) || known(&blocking, name) {
+    for (name, module, lines, entry_point) in &spans {
+        if *entry_point || known(&blocking, name) {
             continue;
         }
         let reads_os = code_lines(lines).any(|line| {
@@ -1003,11 +1022,8 @@ fn blocking_functions(
     loop {
         let mut discovered: Vec<(String, String)> = Vec::new();
 
-        for (name, module, lines) in &spans {
-            if TRAIT_ENTRY_POINTS.contains(&name.as_str())
-                || known(&blocking, name)
-                || known(&discovered, name)
-            {
+        for (name, module, lines, entry_point) in &spans {
+            if *entry_point || known(&blocking, name) || known(&discovered, name) {
                 continue;
             }
             let calls_blocking = code_lines(lines)

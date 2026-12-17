@@ -90,6 +90,7 @@ async fn check_database_health(pool: &MySqlPool) -> Result<(), StatusCode> {
             .instrument(info_span!("db.acquire"))
             .await
             .map_err(|error| {
+                let error = crate::collectors::util::printable_connect_error(&error);
                 error!(%error, "Failed to acquire database connection");
                 StatusCode::SERVICE_UNAVAILABLE
             })?;

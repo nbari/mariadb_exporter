@@ -108,6 +108,28 @@ TLS for the MariaDB connection is configured in the DSN (`ssl-mode`, `ssl-ca`,
 `ssl-cert`, `ssl-key`). The exporter serves `/metrics` over plain HTTP and has no option
 for HTTPS; put a TLS-terminating proxy in front of it if the scrape must be encrypted.
 
+Renewed TLS files are picked up without a restart. Every ten seconds the exporter
+compares the files the DSN names with the ones in use: `ssl-cert` and `ssl-key` whenever
+the mode uses TLS, `ssl-ca` with `VERIFY_CA` and `VERIFY_IDENTITY`. When they have
+changed it opens one connection with the new files, and only if that works do new
+connections use them; sessions that are open are left alone.
+
+- Replace a file by renaming a new one over it, as a Kubernetes secret mount or
+  cert-manager does. Files that are missing, half written or do not fit together are
+  not put into use: the previous ones stay, the log says
+  `changed TLS files are not in use` at `ERROR` with the reason, and the next check
+  tries again.
+- For a change of the authority, put both authorities into the `ssl-ca` file before the
+  server changes its certificate, as with any client.
+- The connection that tries the new files is one more than the three of the pool. An
+  account at its `MAX_USER_CONNECTIONS` is refused it (error 1226 or 1203), but only
+  after the server has accepted the certificates, so that refusal counts as success.
+- A TLS parameter that names a directory, a FIFO or a device is refused at startup.
+- With `ssl-mode=PREFERRED` and a server without TLS the files are never used, and the
+  log says once that they are not verified.
+- The contents of a certificate or key are never logged or put into a response; an error
+  that would quote them reads `a TLS certificate or key cannot be parsed as PEM`.
+
 ### Change Port
 
 Default port is `9306`:

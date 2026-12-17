@@ -230,6 +230,33 @@ Set `DOCKER_HOST` to a Docker/Podman socket if needed. The test skips locally on
 when no runtime is available and it has not been explicitly required; CI requires
 the runtime. Existing databases and certificates are not modified.
 
+## TLS File Renewal Regression
+
+`tests/tls_rotation.rs` starts an isolated MariaDB container with two certificate
+authorities, each with a server and a client certificate, and an account that requires a
+client certificate and may have three sessions. On Unix it runs the actual exporter
+binary with `ssl-mode=VERIFY_IDENTITY` and the three TLS files, and then:
+
+1. replaces the CA file with something that is not a certificate, and requires a new
+   connection to work all the same;
+2. changes the server to the other authority and requires `mariadb_up 0`, which proves
+   that the server changed;
+3. takes all three sessions of the account, replaces the three files, and requires the
+   exporter to log `TLS files changed` while it cannot have a session: the connection
+   that tries the files is refused for the account's limit, after the certificates were
+   accepted;
+4. gives the sessions back and requires `mariadb_up 1` without a restart.
+
+The exporter's log must not contain the text of a certificate or key. The client
+certificates of the fixture carry an extension so that they are X.509 v3; rustls does
+not present a v1 certificate.
+
+```sh
+MARIADB_EXPORTER_REQUIRE_TESTCONTAINERS=1 cargo test --locked --test tls_rotation
+```
+
+The test takes about half a minute: the exporter compares the files every ten seconds.
+
 ## A Server That Stops Answering
 
 `tests/connectivity_failure.rs` puts a small relay between the exporter and the test

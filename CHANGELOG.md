@@ -83,6 +83,15 @@ and release history through 0.12.0.
   `MARIADB_EXPORTER_TLS_KEY`. The exporter never read them, so setting them left a
   plaintext listener without a warning. TLS towards MariaDB is set in the DSN; the
   metrics endpoint is plain HTTP.
+- Renewed TLS files (`ssl-ca`, `ssl-cert`, `ssl-key`) are read without a restart. The
+  files were read once, on the first connection; after a rotation the exporter kept
+  verifying against the old authority and presenting the old certificate, and reported
+  `mariadb_up 0` until it was restarted. It now compares the files every ten seconds
+  and puts changed ones into use once a connection has been opened with them; files
+  that do not work leave the previous ones in use and are reported at `ERROR`. A TLS
+  parameter that names a directory, a FIFO or a device is refused at startup, and an
+  error that would quote a certificate or key is replaced in the log and in the
+  `# Error collecting metrics` comments.
 
 ## [0.12.1]
 

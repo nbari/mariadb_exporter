@@ -26,7 +26,10 @@ static EXCLUDED: OnceCell<Arc<[String]>> = OnceCell::new();
 /// together with different DSNs one sets both. As two cells, one caller could set the
 /// default database and the other the options, and `open_db_connection` then compared
 /// against the wrong database.
-static BASE: OnceCell<(MySqlConnectOptions, String)> = OnceCell::new();
+///
+/// The options can be replaced, the database cannot: renewed TLS files come with the same
+/// DSN; see [`replace_base_connect_options`].
+static BASE: OnceCell<(ArcSwap<MySqlConnectOptions>, String)> = OnceCell::new();
 
 /// `MariaDB` version number (e.g., `100_400` for v10.4).
 static MARIADB_VERSION: OnceCell<ArcSwap<i32>> = OnceCell::new();
@@ -474,10 +477,59 @@ pub fn set_base_connect_options_from_dsn(dsn: &SecretString) -> Result<()> {
         let dbname = parse_database_from_dsn(dsn).unwrap_or_else(|| "mysql".to_string());
         // The first pair stays. A caller that arrived at the same time with another DSN
         // changes nothing, not even half of it.
-        let _ = BASE.set((opts, dbname));
+        let _ = BASE.set((ArcSwap::from_pointee(opts), dbname));
     }
 
     Ok(())
+}
+
+/// Puts `options` in the place of the base connect options, for the connections that
+/// [`open_db_connection`] opens from now on.
+///
+/// For renewed TLS files: the options are built from the same DSN and carry the files'
+/// contents; see `exporter::tls_files`. Does nothing before the base options are set.
+pub(crate) fn replace_base_connect_options(options: MySqlConnectOptions) {
+    if let Some((base, _)) = BASE.get() {
+        base.store(Arc::new(options));
+    }
+}
+
+/// A connection error as text for a log line or a response.
+///
+/// `SQLx` and the PEM parser quote what they could not parse: a certificate bundle
+/// given inline, or the bytes of a line of a key file as a list of numbers. Such a
+/// message is replaced as a whole; every other error is returned as it is.
+pub(crate) fn printable_connect_error(error: &sqlx::Error) -> String {
+    let text = error.to_string();
+    if !matches!(error, sqlx::Error::Tls(_) | sqlx::Error::Configuration(_)) {
+        return text;
+    }
+    let bytes_as_numbers = text
+        .as_bytes()
+        .windows(2)
+        .any(|pair| matches!(pair, [b'[', digit] if digit.is_ascii_digit()));
+    // `Invalid certificate file: <path>` names a file; without `file:` the bundle follows.
+    let quoted_bundle =
+        text.contains("Invalid certificate") && !text.contains("Invalid certificate file: ");
+    if bytes_as_numbers
+        || quoted_bundle
+        || ["-----", "section", "base64"]
+            .iter()
+            .any(|marker| text.contains(marker))
+    {
+        return "a TLS certificate or key cannot be parsed as PEM".to_string();
+    }
+    text
+}
+
+/// [`printable_connect_error`] for an error that may hold a connection error.
+pub(crate) fn printable_error(error: &anyhow::Error) -> String {
+    error
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<sqlx::Error>())
+        .map(|cause| (cause.to_string(), printable_connect_error(cause)))
+        .find(|(text, printable)| text != printable)
+        .map_or_else(|| error.to_string(), |(_, printable)| printable)
 }
 
 /// Returns the default database name derived from the DSN, if available.
@@ -495,7 +547,9 @@ pub fn connect_options_for_db(datname: &str) -> Result<MySqlConnectOptions> {
     let (base, _) = BASE.get().ok_or_else(|| {
         anyhow!("BASE_OPTS not set; call set_base_connect_options_from_dsn() at startup")
     })?;
-    Ok(base.clone().database(datname))
+    // `database` keeps the TLS connector these options have built, so every database
+    // shares the one that was verified.
+    Ok(MySqlConnectOptions::clone(&base.load()).database(datname))
 }
 
 /// Open a fresh connection to the specified non-default database.
@@ -526,8 +580,16 @@ pub async fn open_db_connection(datname: &str) -> Result<MySqlConnection> {
     }
 
     let opts = connect_options_for_db(datname)?;
-    let conn = MySqlConnection::connect_with(&opts).await?;
-    Ok(conn)
+    // The error keeps its type, which callers may inspect, unless its text quotes a TLS
+    // file.
+    MySqlConnection::connect_with(&opts).await.map_err(|error| {
+        let printable = printable_connect_error(&error);
+        if printable == error.to_string() {
+            error.into()
+        } else {
+            anyhow!(printable)
+        }
+    })
 }
 
 #[cfg(test)]
@@ -539,6 +601,66 @@ mod tests {
             server_started: None,
             thread_ids: VecDeque::new(),
         }
+    }
+
+    /// No other unit test sets the base options, so this one finds its own.
+    #[test]
+    fn renewed_options_are_used_for_the_connections_opened_from_then_on() -> Result<()> {
+        set_base_connect_options_from_dsn(&SecretString::from(
+            "mysql://probe@first.example:3307/app",
+        ))?;
+        assert_eq!(connect_options_for_db("other")?.get_host(), "first.example");
+
+        replace_base_connect_options(MySqlConnectOptions::from_str(
+            "mysql://probe@renewed.example:3308/app",
+        )?);
+        let renewed = connect_options_for_db("other")?;
+        assert_eq!(renewed.get_host(), "renewed.example");
+        assert_eq!(renewed.get_port(), 3308);
+        assert_eq!(renewed.get_database(), Some("other"));
+        // The default database is the DSN's, which renewed options do not change.
+        assert_eq!(get_default_database(), Some("app"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_connection_error_that_quotes_a_tls_file_is_replaced() {
+        const REPLACED: &str = "a TLS certificate or key cannot be parsed as PEM";
+        // What the PEM parser says of a key file whose lines were joined: the bytes of
+        // the line, which is the key.
+        for quoting in [
+            "missing section end marker: [45, 45, 45, 45, 45, 69, 78, 68]",
+            "illegal section start: [45, 45, 45, 45, 45, 66, 69, 71, 73, 78]",
+            "base64 decode error: invalid character",
+            "Invalid certificate -----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----",
+        ] {
+            assert_eq!(
+                printable_connect_error(&sqlx::Error::Tls(quoting.into())),
+                REPLACED,
+                "{quoting}"
+            );
+            assert_eq!(
+                printable_connect_error(&sqlx::Error::Configuration(quoting.into())),
+                REPLACED,
+                "{quoting}"
+            );
+            // Also where a collector handed it on with a note of its own.
+            let wrapped = anyhow::Error::from(sqlx::Error::Configuration(quoting.into()))
+                .context("reading the schema sizes");
+            assert_eq!(printable_error(&wrapped), REPLACED, "{quoting}");
+        }
+        // Errors that say what is wrong without quoting anything stay as they are.
+        for plain in [
+            sqlx::Error::Tls("invalid peer certificate: UnknownIssuer".into()),
+            sqlx::Error::Tls("Invalid certificate file: /tls/ca.crt".into()),
+            sqlx::Error::Configuration("user auth key and certs must be given together".into()),
+            sqlx::Error::Protocol("unexpected packet [1, 2, 3] with a section".into()),
+            sqlx::Error::PoolTimedOut,
+        ] {
+            assert_eq!(printable_connect_error(&plain), plain.to_string());
+        }
+        let wrapped = anyhow::Error::from(sqlx::Error::PoolTimedOut).context("schema sizes");
+        assert_eq!(printable_error(&wrapped), "schema sizes");
     }
 
     #[test]

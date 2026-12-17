@@ -403,7 +403,10 @@ impl CollectorRegistry {
             }
 
             Err(e) => {
-                error!("Failed to connect to MariaDB: {}", e);
+                error!(
+                    "Failed to connect to MariaDB: {}",
+                    crate::collectors::util::printable_connect_error(&e)
+                );
                 self.mariadb_up_gauge.set(0.0);
                 false
             }
@@ -447,8 +450,11 @@ impl CollectorRegistry {
                 }
 
                 Err(e) => {
-                    error!("Collector '{}' failed: {}", name, e);
-                    failures.push((name, e.to_string()));
+                    // A collector's query opens a connection when the pool has none
+                    // to give: its error can be a connection error.
+                    let message = crate::collectors::util::printable_error(&e);
+                    error!("Collector '{}' failed: {}", name, message);
+                    failures.push((name, message));
                 }
             }
         }
