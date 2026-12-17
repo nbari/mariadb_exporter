@@ -288,14 +288,16 @@ fn container_files_only_name_variables_the_exporter_reads() -> anyhow::Result<()
 
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
 
-    // What the binary reads: the CLI's `env` bindings, and the one variable it reads
-    // directly (shown to work in the test above).
+    // What the binary reads: the CLI's `env` bindings, the one variable it reads directly
+    // (shown to work in the test above), and the log filter's, which `EnvFilter` reads in
+    // `src/cli/telemetry.rs`.
     let mut read: Vec<String> = commands::new()
         .get_arguments()
         .filter_map(|arg| arg.get_env())
         .map(|name| name.to_string_lossy().into_owned())
         .collect();
     read.push(SERVER_LABEL_ENV.to_string());
+    read.push(tracing_subscriber::EnvFilter::DEFAULT_ENV.to_string());
     assert!(
         read.iter().any(|name| name == "MARIADB_EXPORTER_DSN"),
         "the CLI's env bindings should be found: {read:?}"
