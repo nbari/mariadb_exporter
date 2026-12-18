@@ -45,7 +45,7 @@ RUN . /tmp/rust_target.env && \
 # Runtime stage - using distroless for minimal attack surface
 # Distroless images contain only your application and runtime dependencies
 # No shell, package manager, or other unnecessary tools
-FROM gcr.io/distroless/static-debian12:nonroot
+FROM gcr.io/distroless/static-debian13:nonroot
 
 # Copy binary from builder
 COPY --from=builder --chmod=755 /build/output/mariadb_exporter /usr/local/bin/mariadb_exporter

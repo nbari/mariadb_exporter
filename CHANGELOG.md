@@ -96,6 +96,13 @@ and release history through 0.12.0.
   error that would quote a certificate or key is replaced in the log and in the
   `# Error collecting metrics` comments.
 
+### Changed
+- CI runs the whole suite against MariaDB 12.3, the current long-term release, as well
+  as 10.11, 11.4 and 11.8.
+- The container images are built on distroless for Debian 13 (`static-debian13`), which
+  brings newer CA certificates and time zone data. The image holds nothing else but the
+  static binary, as before.
+
 ## [0.12.1]
 
 ### Fixed
