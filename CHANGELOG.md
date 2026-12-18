@@ -11,7 +11,7 @@ workflow writes them from the commit subjects since the previous release, so the
 match what shipped (see [RELEASING.md](RELEASING.md)). This file records pending changes
 and release history through 0.12.0.
 
-## Unreleased
+## [0.13.0]
 
 ### Added
 
