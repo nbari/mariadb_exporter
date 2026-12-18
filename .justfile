@@ -183,7 +183,7 @@ test-all-mariadb:
     #!/usr/bin/env bash
     set -euo pipefail
 
-    VERSIONS=(10.11 11.4 11.8)
+    VERSIONS=(10.11 11.4 11.8 12.3)
     FAILED=()
 
     echo "🚀 Starting all MariaDB versions..."
@@ -212,7 +212,7 @@ test-all-mariadb:
     echo ""
     idx=0
     for v in "${VERSIONS[@]}"; do
-        PORT=$((3306 + idx))
+        PORT=$((3310 + idx))
         NAME="mariadb${v//./}"
         echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
         echo "🐬 Testing MariaDB ${v} (port ${PORT})"

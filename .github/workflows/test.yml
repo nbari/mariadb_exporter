@@ -153,6 +153,7 @@ jobs:
           - 10.11
           - 11.4
           - 11.8
+          - 12.3
     runs-on: ubuntu-latest
     needs:
       - format
