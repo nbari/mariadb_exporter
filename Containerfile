@@ -80,9 +80,10 @@ EXPOSE 9306
 # Note: No built-in HEALTHCHECK in distroless images (no shell/wget/curl)
 # Use external health checks instead:
 # - Kubernetes: livenessProbe with httpGet on /livez (does not touch MariaDB),
-#   readinessProbe with httpGet on /health (checks MariaDB). Do not use /health for
-#   liveness: it answers 503 while the database is down and the container would be
-#   restarted.
+#   readinessProbe with httpGet on /health (checks MariaDB). Give the readiness probe
+#   timeoutSeconds: 3 or more: /health gives MariaDB two seconds before it answers 503,
+#   and the default of one second cuts that off. Do not use /health for liveness: it
+#   answers 503 while the database is down and the container would be restarted.
 # - Docker Compose: a healthcheck runs inside the image, which has no wget/curl;
 #   request /livez or /health from the host instead
 # - Prometheus: Scraping /metrics already monitors availability
