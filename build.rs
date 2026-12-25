@@ -1,7 +1,8 @@
 //! Builds what `mariadb_exporter --version` prints, in rustc's format: the version,
 //! then the short commit hash and the commit date, `0.11.1 (8ba707eac 2026-11-28)`.
 //! `mariadb_exporter -V` prints the version alone. The CLI appends the compiled
-//! telemetry capability on a second line.
+//! telemetry capability on a second line. `/health` and the build information metric
+//! show the full hash of the same commit.
 //!
 //! The commit comes from, in order:
 //! 1. `.cargo_vcs_info.json`, which `cargo package`/`cargo publish` writes into
@@ -34,10 +35,14 @@ fn main() {
     let manifest_dir = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default());
     let version = env::var("CARGO_PKG_VERSION").unwrap_or_default();
 
-    let long_version = match packaged_commit(&manifest_dir)
+    let commit = packaged_commit(&manifest_dir)
         .map(|sha| (sha, None))
-        .or_else(|| git_commit(&manifest_dir))
-    {
+        .or_else(|| git_commit(&manifest_dir));
+    if let Some((sha, _)) = &commit {
+        println!("cargo:rustc-env=MARIADB_EXPORTER_GIT_COMMIT={sha}");
+    }
+
+    let long_version = match commit {
         Some((sha, Some(date))) => format!("{version} ({} {date})", short(&sha)),
         Some((sha, None)) => format!("{version} ({})", short(&sha)),
         None => version,
