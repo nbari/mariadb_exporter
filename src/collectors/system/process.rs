@@ -16,9 +16,13 @@
 //!
 //! - **CPU** is a cumulative counter,
 //!   `mariadb_system_process_group_cpu_seconds_total` (`utime + stime`). It is
-//!   built by accumulating per-PID deltas so process churn (a restart, or a
+//!   built by accumulating per-process deltas so process churn (a restart, or a
 //!   second instance stopping) never makes the group counter go backwards; use
-//!   `rate()` to get "cores consumed by `MariaDB`".
+//!   `rate()` to get "cores consumed by `MariaDB`". Sessions are threads, and the
+//!   kernel keeps the time of threads that ended in the total of the process, so
+//!   short connections are counted. A server that was restarted between two
+//!   samples counts from its start; what the old one used after its last sample
+//!   is lost.
 //! - **Memory** is `mariadb_system_process_group_memory_bytes`. On Linux this is
 //!   **RSS**, read from `/proc/<pid>/statm`; on FreeBSD it is the summed RSS
 //!   reported by `sysinfo`. `--system.process-memory=pss` switches Linux to PSS
@@ -156,8 +160,87 @@ fn is_group_member(process_name: &str) -> bool {
 /// One sampled process: its PID, cumulative CPU seconds, and resident bytes.
 struct ProcSample {
     pid: u32,
-    cpu_seconds: f64,
-    mem_bytes: u64,
+    /// When the process started, in the unit of the platform. Tells a process apart from an
+    /// earlier one with the same PID, as a restarted container has.
+    started: Option<u64>,
+    /// `None` when the process is there but its CPU time could not be read.
+    cpu_seconds: Option<f64>,
+    /// `None` when the process is there but its memory could not be read.
+    mem_bytes: Option<u64>,
+}
+
+/// The server processes found by one walk over the process table.
+struct Listing {
+    processes: Vec<ProcSample>,
+    /// Whether the name of every process could be read. If not, a server may be missing here.
+    complete: bool,
+}
+
+/// What is remembered of a process until the next sample.
+#[derive(Clone, Copy, Debug)]
+struct Baseline {
+    started: Option<u64>,
+    /// `None` when the process was seen but its CPU time never read.
+    cpu_seconds: Option<f64>,
+}
+
+/// CPU accounting of the group between two samples.
+#[derive(Debug, Default)]
+struct CpuState {
+    /// Every live process, by PID.
+    baselines: HashMap<u32, Baseline>,
+    /// Whether the previous walk saw every process. A process that is new after such a walk
+    /// was started since. Before the first walk nothing is known.
+    complete: bool,
+}
+
+impl CpuState {
+    /// Remembers `listing` and returns the CPU seconds used since the previous one, never
+    /// negative.
+    ///
+    /// All the time of a process that was started since is new. Without that, a server that
+    /// restarts between any two scrapes would seem to use no CPU at all.
+    fn advance(&mut self, listing: &Listing) -> f64 {
+        let old = std::mem::take(&mut self.baselines);
+        let mut used = 0.0;
+
+        for sample in &listing.processes {
+            let known = old.get(&sample.pid).copied();
+            let Some(cpu_seconds) = sample.cpu_seconds else {
+                // Unknown, not 0: the next reading would add everything the process ever used.
+                let unread = Baseline {
+                    started: sample.started,
+                    cpu_seconds: None,
+                };
+                self.baselines.insert(sample.pid, known.unwrap_or(unread));
+                continue;
+            };
+
+            let before = match known {
+                Some(baseline) if baseline.started == sample.started => baseline.cpu_seconds,
+                // Seen before, but neither its start nor its CPU time could be read: this can
+                // be the same process.
+                Some(Baseline {
+                    started: None,
+                    cpu_seconds: None,
+                }) => None,
+                _ => self.complete.then_some(0.0),
+            };
+            if let Some(before) = before {
+                used += (cpu_seconds - before).max(0.0);
+            }
+            self.baselines.insert(
+                sample.pid,
+                Baseline {
+                    started: sample.started,
+                    cpu_seconds: Some(cpu_seconds),
+                },
+            );
+        }
+
+        self.complete = listing.complete;
+        used
+    }
 }
 
 /// Parses the summed `utime + stime` clock ticks from a `/proc/<pid>/stat` line.
@@ -174,6 +257,17 @@ fn parse_stat_cpu_ticks(stat: &str) -> Option<u64> {
     let utime = fields.get(11)?.parse::<u64>().ok()?;
     let stime = fields.get(12)?.parse::<u64>().ok()?;
     Some(utime.saturating_add(stime))
+}
+
+/// Parses the start time (field 22, in clock ticks since boot) from a `/proc/<pid>/stat` line.
+#[cfg(target_os = "linux")]
+fn parse_stat_start_ticks(stat: &str) -> Option<u64> {
+    let rparen = stat.rfind(')')?;
+    stat.get(rparen + 1..)?
+        .split_whitespace()
+        .nth(19)?
+        .parse()
+        .ok()
 }
 
 /// Extracts the `Pss:` value (in kB) from a `/proc/<pid>/smaps_rollup` dump.
@@ -235,7 +329,7 @@ fn read_rss_bytes(pid: u32, page_size: u64) -> Option<u64> {
 /// page-table walk of `nbari/pg_exporter#35`. Taking them as arguments also makes the
 /// dispatch testable without reading a live process, whose footprint moves between reads.
 #[cfg(target_os = "linux")]
-fn select_memory_source<P, R>(source: ProcessMemorySource, pss: P, statm: R) -> u64
+fn select_memory_source<P, R>(source: ProcessMemorySource, pss: P, statm: R) -> Option<u64>
 where
     P: FnOnce() -> Option<u64>,
     R: FnOnce() -> Option<u64>,
@@ -246,12 +340,11 @@ where
         // reporting nothing.
         ProcessMemorySource::Pss => pss().or_else(statm),
     }
-    .unwrap_or(0)
 }
 
 /// Reads the memory figure for one PID from the configured source.
 #[cfg(target_os = "linux")]
-fn read_memory_bytes(pid: u32, page_size: u64, source: ProcessMemorySource) -> u64 {
+fn read_memory_bytes(pid: u32, page_size: u64, source: ProcessMemorySource) -> Option<u64> {
     select_memory_source(
         source,
         || read_pss_bytes(pid),
@@ -261,65 +354,84 @@ fn read_memory_bytes(pid: u32, page_size: u64, source: ProcessMemorySource) -> u
 
 /// Samples every `mariadbd`/`mysqld` process on Linux by reading `/proc` directly.
 ///
-/// Returns `None` when the process table itself could not be read. That is
-/// deliberately distinct from `Some(vec![])`: an empty vector means "the host was
-/// read and no server process is running here", while `None` means "the source is
-/// unreadable", which must never be published as a factual zero.
+/// Returns `None` when the process table could not be read, or when no server was found and
+/// some processes could not be read. That is deliberately distinct from an empty listing,
+/// which means "the host was read and no server process is running here".
+///
+/// A process that exits during the walk is left out.
 ///
 /// Blocking, synchronous I/O: callers must run this on the blocking pool via
 /// [`blocking::offload_coalesced`], never inline on a runtime worker
 /// (`nbari/pg_exporter#35`).
 #[cfg(target_os = "linux")]
-fn sample_processes(source: ProcessMemorySource) -> Option<Vec<ProcSample>> {
+fn sample_processes(source: ProcessMemorySource) -> Option<Listing> {
     let hz = clk_tck();
     let bytes_per_page = page_size();
-    let mut out = Vec::new();
+    let mut processes = Vec::new();
+    let mut complete = true;
 
-    let entries = std::fs::read_dir("/proc").ok()?;
-
-    for entry in entries.flatten() {
-        let file_name = entry.file_name();
+    for entry in std::fs::read_dir("/proc").ok()? {
+        let file_name = entry.ok()?.file_name();
         let Some(pid) = file_name.to_str().and_then(|name| name.parse::<u32>().ok()) else {
             continue;
         };
 
-        let Ok(comm) = std::fs::read_to_string(format!("/proc/{pid}/comm")) else {
-            continue;
+        let comm = match std::fs::read_to_string(format!("/proc/{pid}/comm")) {
+            Ok(comm) => comm,
+            Err(error) => {
+                // Gone since the listing, or not readable for this user (`hidepid`).
+                if error.kind() != std::io::ErrorKind::NotFound
+                    && error.raw_os_error() != Some(libc::ESRCH)
+                {
+                    complete = false;
+                }
+                continue;
+            }
         };
         if !is_group_member(&comm) {
             continue;
         }
 
-        let cpu_seconds = std::fs::read_to_string(format!("/proc/{pid}/stat"))
-            .ok()
-            .and_then(|stat| parse_stat_cpu_ticks(&stat))
-            .map_or(0.0, |ticks| ticks_to_seconds(ticks, hz));
-
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok();
+        let started = stat.as_deref().and_then(parse_stat_start_ticks);
+        let cpu_seconds = stat
+            .as_deref()
+            .and_then(parse_stat_cpu_ticks)
+            .map(|ticks| ticks_to_seconds(ticks, hz));
         let mem_bytes = read_memory_bytes(pid, bytes_per_page, source);
 
-        out.push(ProcSample {
+        if (cpu_seconds.is_none() || mem_bytes.is_none())
+            && !std::path::Path::new(&format!("/proc/{pid}")).exists()
+        {
+            continue;
+        }
+
+        processes.push(ProcSample {
             pid,
+            started,
             cpu_seconds,
             mem_bytes,
         });
     }
 
-    Some(out)
+    (complete || !processes.is_empty()).then_some(Listing {
+        processes,
+        complete,
+    })
 }
 
 /// Samples every `mariadbd`/`mysqld` process on FreeBSD via `sysinfo`. There is
 /// no cheap PSS, so memory is RSS (`Process::memory`) regardless of
 /// [`ProcessMemorySource`].
 ///
-/// Returns `None` only when the `sysinfo` handle cannot be created, so the group keeps
-/// its last good values; otherwise `sysinfo` reports an empty process list rather than
-/// a read failure.
+/// Returns `None` when the `sysinfo` handle cannot be created or the processes cannot be
+/// listed, so the group keeps its last good values.
 ///
 /// Blocking, synchronous I/O: callers must run this on the blocking pool via
 /// [`blocking::offload_coalesced`], never inline on a runtime worker
 /// (`nbari/pg_exporter#35`).
 #[cfg(target_os = "freebsd")]
-fn sample_processes(system: &Mutex<LazySystem>) -> Option<Vec<ProcSample>> {
+fn sample_processes(system: &Mutex<LazySystem>) -> Option<Listing> {
     use sysinfo::{ProcessRefreshKind, ProcessesToUpdate};
 
     let mut guard = match system.lock() {
@@ -332,27 +444,35 @@ fn sample_processes(system: &Mutex<LazySystem>) -> Option<Vec<ProcSample>> {
     // Without a handle the process table cannot be read at all.
     let system = guard.system_handle("system.process")?;
 
-    system.refresh_processes_specifics(
+    let refreshed = system.refresh_processes_specifics(
         ProcessesToUpdate::All,
         true,
         ProcessRefreshKind::nothing().with_memory().with_cpu(),
     );
+    // There is always a process, this one. `sysinfo` reports a failure as none at all.
+    if refreshed == 0 {
+        return None;
+    }
 
-    let mut out = Vec::new();
+    let mut processes = Vec::new();
     for (pid, process) in system.processes() {
         let name = process.name().to_string_lossy();
         if !is_group_member(&name) {
             continue;
         }
-        out.push(ProcSample {
+        processes.push(ProcSample {
             pid: pid.as_u32(),
+            started: Some(process.start_time()),
             // accumulated_cpu_time() is in CPU-milliseconds.
-            cpu_seconds: ticks_to_seconds(process.accumulated_cpu_time(), 1000.0),
-            mem_bytes: process.memory(),
+            cpu_seconds: Some(ticks_to_seconds(process.accumulated_cpu_time(), 1000.0)),
+            mem_bytes: Some(process.memory()),
         });
     }
 
-    Some(out)
+    Some(Listing {
+        processes,
+        complete: true,
+    })
 }
 
 /// Aggregate host CPU and memory for the `MariaDB` server process group.
@@ -378,10 +498,10 @@ pub struct ProcessGroupCollector {
     /// `unfulfilled_lint_expectations` and move the failure to the Linux clippy job.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     memory_source: ProcessMemorySource,
-    /// Last observed cumulative CPU seconds per live PID, used to accumulate a
+    /// Last observed cumulative CPU seconds per live process, used to accumulate a
     /// monotonic group counter across process churn. Held across the sample so
     /// two collections cannot publish their baselines out of order.
-    prev_cpu: Arc<Mutex<HashMap<u32, f64>>>,
+    prev_cpu: Arc<Mutex<CpuState>>,
     /// Caps the collector at one in-flight blocking sample; see
     /// [`blocking::offload_coalesced`].
     sample_slot: Arc<tokio::sync::Mutex<()>>,
@@ -453,7 +573,7 @@ impl ProcessGroupCollector {
             memory_bytes,
             proc_count,
             memory_source,
-            prev_cpu: Arc::new(Mutex::new(HashMap::new())),
+            prev_cpu: Arc::new(Mutex::new(CpuState::default())),
             sample_slot: Arc::new(tokio::sync::Mutex::new(())),
             #[cfg(target_os = "freebsd")]
             system: Arc::new(Mutex::new(LazySystem::new())),
@@ -475,7 +595,7 @@ impl ProcessGroupCollector {
     }
 
     /// Guards the platform check, then samples and publishes under the CPU baseline lock.
-    fn collect_stats_with(&self, sample: impl FnOnce() -> Option<Vec<ProcSample>>) {
+    fn collect_stats_with(&self, sample: impl FnOnce() -> Option<Listing>) {
         if !SUPPORTED {
             if !self.unsupported_warned.swap(true, Ordering::Relaxed) {
                 warn!(
@@ -501,7 +621,7 @@ impl ProcessGroupCollector {
     /// `try_lock`, not `lock`: an overlapping collection skips rather than queueing behind
     /// a `/proc` walk. The outer one-slot guard in [`blocking::offload_coalesced`] already
     /// prevents scrape-driven overlap; this is the defence for direct calls.
-    fn sample_and_publish(&self, sample: impl FnOnce() -> Option<Vec<ProcSample>>) {
+    fn sample_and_publish(&self, sample: impl FnOnce() -> Option<Listing>) {
         let mut prev = match self.prev_cpu.try_lock() {
             Ok(guard) => guard,
             Err(std::sync::TryLockError::WouldBlock) => {
@@ -524,10 +644,13 @@ impl ProcessGroupCollector {
     /// snapshot, matching the `Err` half of the settlement contract. Publishing zeros
     /// there would claim "MariaDB is using no CPU or memory", which is a factual
     /// assertion the exporter cannot make when it could not read the source at all.
-    /// `Some(vec![])` is different: the host was read and no server process runs here,
+    /// An empty listing is different: the host was read and no server process runs here,
     /// so an honest zero is published.
-    fn publish(&self, prev: &mut HashMap<u32, f64>, observed: Option<Vec<ProcSample>>) {
-        let Some(samples) = observed else {
+    ///
+    /// The same goes for one process that could not be read: the memory keeps its last good
+    /// value, and the counter catches up as soon as the CPU time can be read again.
+    fn publish(&self, prev: &mut CpuState, observed: Option<Listing>) {
+        let Some(listing) = observed else {
             if !self.unreadable_warned.swap(true, Ordering::Relaxed) {
                 warn!(
                     "collector.system could not read the host process table; MariaDB \
@@ -537,53 +660,46 @@ impl ProcessGroupCollector {
             return;
         };
 
-        let mut delta_total = 0.0_f64;
-        let mut mem_total = 0_u64;
-        let mut current = HashMap::with_capacity(samples.len());
-
-        for sample in &samples {
-            // Only positive deltas count: a missing PID (exited) simply stops
-            // contributing, and a reused PID with a lower total is treated as a
-            // reset (new baseline), so the group counter never decreases.
-            if let Some(&previous) = prev.get(&sample.pid)
-                && sample.cpu_seconds >= previous
-            {
-                delta_total += sample.cpu_seconds - previous;
-            }
-            mem_total = mem_total.saturating_add(sample.mem_bytes);
-            current.insert(sample.pid, sample.cpu_seconds);
-        }
-
+        let used = prev.advance(&listing);
+        let samples = &listing.processes;
+        let mem_total = samples.iter().try_fold(0_u64, |total, sample| {
+            sample.mem_bytes.map(|bytes| total.saturating_add(bytes))
+        });
         let count = i64::try_from(samples.len()).unwrap_or(i64::MAX);
-        *prev = current;
 
         // Materialise the counter on every fresh scrape, even when the delta is
         // zero: having observed the group, "0 additional CPU seconds" is a
         // truthful current reading, and it gives `rate()` a series to work with
         // from the first scrape instead of only after the first busy interval.
-        let cpu = self.cpu_seconds.with_label_values(&[GROUP]);
-        if delta_total > 0.0 {
-            cpu.inc_by(delta_total);
+        if used > 0.0 || samples.iter().all(|sample| sample.cpu_seconds.is_some()) {
+            self.cpu_seconds.with_label_values(&[GROUP]).inc_by(used);
         }
-        self.memory_bytes
-            .with_label_values(&[GROUP])
-            .set(to_i64(mem_total));
+        if let Some(mem_total) = mem_total {
+            self.memory_bytes
+                .with_label_values(&[GROUP])
+                .set(to_i64(mem_total));
+        }
         self.proc_count.with_label_values(&[GROUP]).set(count);
 
         debug!(
             count,
-            mem_bytes = mem_total,
+            mem_bytes = ?mem_total,
             "updated mariadb process-group metrics"
         );
     }
 
     /// Publishes `observed` directly, bypassing the platform gate.
     ///
-    /// Used by tests to drive the settlement paths (`None` versus `Some(vec![])`) on hosts
+    /// Used by tests to drive the settlement paths (`None` versus an empty listing) on hosts
     /// where per-process sampling is not implemented.
     #[cfg(test)]
     fn apply_samples(&self, observed: Option<Vec<ProcSample>>) {
-        self.sample_and_publish(|| observed);
+        self.sample_and_publish(|| {
+            observed.map(|processes| Listing {
+                processes,
+                complete: true,
+            })
+        });
     }
 }
 
@@ -642,7 +758,7 @@ impl Collector for ProcessGroupCollector {
         self.memory_bytes.reset();
         self.proc_count.reset();
         match self.prev_cpu.try_lock() {
-            Ok(mut guard) => guard.clear(),
+            Ok(mut guard) => *guard = CpuState::default(),
             Err(std::sync::TryLockError::WouldBlock) => {
                 // A sample holds the baseline. Leaving it is harmless: the series were
                 // removed, and the next sample re-establishes them from real deltas.
@@ -650,7 +766,7 @@ impl Collector for ProcessGroupCollector {
             }
             Err(std::sync::TryLockError::Poisoned(poisoned)) => {
                 warn!("process-group cpu mutex was poisoned, recovering");
-                poisoned.into_inner().clear();
+                *poisoned.into_inner() = CpuState::default();
             }
         }
     }
@@ -664,6 +780,121 @@ impl Collector for ProcessGroupCollector {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    fn process(
+        pid: u32,
+        started: u64,
+        cpu_seconds: Option<f64>,
+        mem_bytes: Option<u64>,
+    ) -> ProcSample {
+        ProcSample {
+            pid,
+            started: Some(started),
+            cpu_seconds,
+            mem_bytes,
+        }
+    }
+
+    /// Feeds one process list per step and checks the CPU seconds each step adds.
+    fn assert_steps(steps: Vec<(Vec<ProcSample>, bool, f64)>) {
+        let mut state = CpuState::default();
+        for (step, (processes, complete, expected)) in steps.into_iter().enumerate() {
+            let used = state.advance(&Listing {
+                processes,
+                complete,
+            });
+            assert!((used - expected).abs() < 1e-9, "step {step}: {used}");
+        }
+    }
+
+    /// A server in a crash loop has a new process at every scrape. It is busy, not idle.
+    #[test]
+    fn a_restarted_server_counts_from_its_start() {
+        assert_steps(vec![
+            // Seen for the first time: what it used before is not known to be new.
+            (vec![process(10, 1, Some(500.0), None)], true, 0.0),
+            (vec![process(10, 1, Some(503.0), None)], true, 3.0),
+            (vec![process(11, 2, Some(4.0), None)], true, 4.0),
+            // The same PID, as in a container: with less and with more time than before.
+            (vec![process(11, 3, Some(2.0), None)], true, 2.0),
+            (vec![process(11, 4, Some(9.0), None)], true, 9.0),
+            // Stopped, and started again later.
+            (vec![], true, 0.0),
+            (vec![process(12, 5, Some(1.5), None)], true, 1.5),
+        ]);
+    }
+
+    /// A process that was only not visible before may be old.
+    #[test]
+    fn a_process_that_was_hidden_before_does_not_add_its_past() {
+        assert_steps(vec![
+            (vec![process(10, 1, Some(5.0), None)], false, 0.0),
+            (
+                vec![
+                    process(10, 1, Some(6.0), None),
+                    process(20, 1, Some(9_000.0), None),
+                ],
+                true,
+                1.0,
+            ),
+        ]);
+    }
+
+    #[test]
+    fn an_unreadable_cpu_time_is_not_zero() {
+        assert_steps(vec![
+            (vec![process(10, 1, Some(9_000.0), None)], true, 0.0),
+            (vec![process(10, 1, None, None)], true, 0.0),
+            (vec![process(10, 1, Some(9_002.0), None)], true, 2.0),
+        ]);
+        // Never read before.
+        let unknown = ProcSample {
+            pid: 10,
+            started: None,
+            cpu_seconds: None,
+            mem_bytes: None,
+        };
+        assert_steps(vec![
+            (vec![], true, 0.0),
+            (vec![unknown], true, 0.0),
+            (vec![process(10, 1, Some(9_000.0), None)], true, 0.0),
+            (vec![process(10, 1, Some(9_001.0), None)], true, 1.0),
+        ]);
+    }
+
+    #[test]
+    fn an_unreadable_process_keeps_the_last_good_memory() {
+        let collector = ProcessGroupCollector::new();
+        let registry = Registry::new();
+        collector.register_metrics(&registry).unwrap();
+        let names = || -> Vec<String> {
+            registry
+                .gather()
+                .iter()
+                .map(|family| family.name().to_owned())
+                .collect()
+        };
+
+        collector.apply_samples(Some(vec![process(1, 1, None, None)]));
+        assert_eq!(names(), ["mariadb_system_process_group_count"]);
+
+        collector.apply_samples(Some(vec![process(1, 1, Some(5.0), Some(300))]));
+        collector.apply_samples(Some(vec![process(1, 1, None, None)]));
+        assert_eq!(
+            collector.memory_bytes.with_label_values(&[GROUP]).get(),
+            300
+        );
+        assert_eq!(collector.proc_count.with_label_values(&[GROUP]).get(), 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn parse_stat_start_ticks_reads_field_22() {
+        let fields: Vec<String> = (4..=30).map(|number| number.to_string()).collect();
+        let stat = format!("1234 (weird ) name) S {}", fields.join(" "));
+        assert_eq!(parse_stat_start_ticks(&stat), Some(22));
+        assert_eq!(parse_stat_start_ticks("1 (x) S 1 2 3"), None);
+    }
 
     #[test]
     fn collector_name_is_system_process() {
@@ -814,7 +1045,7 @@ mod tests {
             || Some(4096),
         );
 
-        assert_eq!(bytes, 4096, "rss mode must report the statm reader's value");
+        assert_eq!(bytes, Some(4096), "rss mode must report the statm reader's value");
         assert_eq!(
             pss_calls.get(),
             0,
@@ -829,22 +1060,22 @@ mod tests {
     fn pss_mode_reads_pss_and_falls_back_to_statm_when_it_is_unreadable() {
         assert_eq!(
             select_memory_source(ProcessMemorySource::Pss, || Some(999), || Some(4096)),
-            999,
+            Some(999),
             "pss mode must report the smaps_rollup reader's value, or \
              --system.process-memory=pss silently does nothing"
         );
         assert_eq!(
             select_memory_source(ProcessMemorySource::Pss, || None, || Some(4096)),
-            4096,
+            Some(4096),
             "pss mode must fall back to statm when smaps_rollup is unreadable"
         );
     }
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn both_sources_report_zero_when_nothing_is_readable() {
+    fn neither_source_reports_a_value_when_nothing_is_readable() {
         for source in [ProcessMemorySource::Rss, ProcessMemorySource::Pss] {
-            assert_eq!(select_memory_source(source, || None, || None), 0);
+            assert_eq!(select_memory_source(source, || None, || None), None);
         }
     }
 
@@ -854,11 +1085,7 @@ mod tests {
     fn a_concurrent_collection_skips_instead_of_interleaving_samples() {
         let collector = ProcessGroupCollector::new();
 
-        collector.apply_samples(Some(vec![ProcSample {
-            pid: 4242,
-            cpu_seconds: 5.0,
-            mem_bytes: 1_000_000,
-        }]));
+        collector.apply_samples(Some(vec![process(4242, 1, Some(5.0), Some(1_000_000))]));
 
         let sampled = std::cell::Cell::new(false);
         #[allow(clippy::unwrap_used)]
@@ -866,7 +1093,7 @@ mod tests {
 
         collector.sample_and_publish(|| {
             sampled.set(true);
-            Some(Vec::new())
+            None
         });
 
         assert!(
@@ -941,11 +1168,7 @@ mod tests {
     fn unreadable_process_table_preserves_the_last_good_snapshot() {
         let collector = ProcessGroupCollector::new();
 
-        collector.apply_samples(Some(vec![ProcSample {
-            pid: 4242,
-            cpu_seconds: 12.0,
-            mem_bytes: 3_000_000,
-        }]));
+        collector.apply_samples(Some(vec![process(4242, 1, Some(12.0), Some(3_000_000))]));
         let mem_before = collector.memory_bytes.with_label_values(&[GROUP]).get();
         let count_before = collector.proc_count.with_label_values(&[GROUP]).get();
         assert_eq!(mem_before, 3_000_000);
@@ -970,11 +1193,7 @@ mod tests {
     fn readable_host_with_no_server_process_publishes_an_honest_zero() {
         let collector = ProcessGroupCollector::new();
 
-        collector.apply_samples(Some(vec![ProcSample {
-            pid: 4242,
-            cpu_seconds: 12.0,
-            mem_bytes: 3_000_000,
-        }]));
+        collector.apply_samples(Some(vec![process(4242, 1, Some(12.0), Some(3_000_000))]));
 
         // Distinct from `None`: the host *was* read and no server process runs here.
         collector.apply_samples(Some(Vec::new()));

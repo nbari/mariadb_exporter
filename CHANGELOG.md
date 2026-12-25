@@ -11,6 +11,24 @@ workflow writes them from the commit subjects since the previous release, so the
 match what shipped (see [RELEASING.md](RELEASING.md)). This file records pending changes
 and release history through 0.12.0.
 
+## [0.13.1]
+
+### Changed
+
+- The build no longer uses `git2`, whose version 0.21 has an advisory (RUSTSEC-2026-0706). It
+  was only used at build time, to find the commit. An exporter installed with `cargo install`
+  now also shows its commit in `/health` and `mariadb_exporter_build_info`.
+
+### Fixed
+
+- System: `mariadb_system_process_group_cpu_seconds_total` left out the CPU time a server had
+  used between its restart and the next scrape, so a server in a crash loop looked idle. It
+  counts from the start of the new process now.
+- System: when the CPU time of the server could not be read for one scrape, the next one added
+  everything the process had ever used to the counter. When its memory could not be read,
+  `mariadb_system_process_group_memory_bytes` was 0; it keeps the last value now. A host where
+  processes are hidden from the exporter is not reported as one without a server any more.
+
 ## [0.13.0]
 
 ### Added

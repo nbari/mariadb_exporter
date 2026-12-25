@@ -78,6 +78,11 @@ missing source, so the series stay published.
 
 Cardinality is fixed at one series per metric, whatever the host runs.
 
+**CPU accounting** covers every session, including connections that open and close between
+two scrapes: they are threads, and the kernel keeps their time in the total of the process.
+A server that was restarted between two scrapes counts from its start. What the old process
+used after its last scrape is lost.
+
 **Group membership** matches processes whose command name is exactly
 `mariadbd`, `mysqld`, `mariadbd-safe`, or `mysqld_safe` (case-insensitive).
 `mariadbd` is the real binary name on MariaDB 10.5+; `mysqld` covers older
@@ -162,6 +167,7 @@ database collectors or pile work onto the blocking pool
 | Process group matches zero processes | `Fresh` with `count=0` — an honest "no server here" |
 | Unsupported platform (`system.process`) | `Skipped`, all group series removed |
 | OS read error (unreadable `/proc`, …) | warn + preserve, **not** `Err` |
+| One server process could not be read | `Fresh`, memory keeps its last value, the CPU counter catches up later |
 | OS sample did not complete (panicked/cancelled blocking task) | warn + preserve, **not** `Err` |
 | A previous sample is still running | previous values kept; no duplicate work submitted |
 
