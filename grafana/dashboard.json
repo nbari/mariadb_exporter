@@ -11764,7 +11764,7 @@
     "mariadb_exporter",
     "monitoring",
     "mysql",
-    "0.13.0"
+    "0.13.1"
   ],
   "templating": {
     "list": [
@@ -11886,5 +11886,5 @@
   "timezone": "",
   "title": "MariaDB Monitoring Dashboard",
   "uid": "mariadb-comprehensive",
-  "version": 9
+  "version": 10
 }
