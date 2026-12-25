@@ -501,9 +501,11 @@ async fn uninstrumented_threads(pool: &MySqlPool) -> Result<()> {
     .execute(&mut *session)
     .await?;
     let checked = check_nothing(pool, "a session is not instrumented").await;
+    // Every session, not only this one: the pool may have opened another while no account
+    // was instrumented, and that one stays without.
     sqlx::raw_sql(
         "UPDATE performance_schema.threads SET INSTRUMENTED = 'YES'
-         WHERE PROCESSLIST_ID = CONNECTION_ID()",
+         WHERE INSTRUMENTED <> 'YES'",
     )
     .execute(&mut *session)
     .await?;
